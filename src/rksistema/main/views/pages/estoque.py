@@ -46,6 +46,79 @@ def _calcular_saldos(deposito_id=None):
         saldos[m.sku_id] += m.quantidade if m.eh_entrada else -m.quantidade
     return saldos
 
+def _itens_formulario_saida(dados):
+    """Monta os itens (principal + linhas extras + blocos de clientes) a partir
+    do cleaned_data do MovimentacaoSaidaForm. Usado por saída e orçamento."""
+    # `is not None` (e não `or None`): preço 0,00 é uma bonificação válida e
+    # não pode cair no preço de tabela do SKU.
+    itens = [{"sku": dados["sku"], "quantidade": dados["quantidade"],
+              "preco_unitario": dados.get("preco_unitario"),
+              "parceiro": dados.get("parceiro")}]
+    indices_principais = sorted({
+        int(match.group(1))
+        for nome in dados
+        if (match := re.fullmatch(r"sku_(\d+)", nome))
+    })
+    for indice in indices_principais:
+        sku = dados.get(f"sku_{indice}")
+        quantidade = dados.get(f"quantidade_{indice}")
+        if sku and quantidade:
+            itens.append({
+                "sku": sku,
+                "quantidade": quantidade,
+                "preco_unitario": dados.get(f"preco_unitario_{indice}"),
+                "parceiro": dados.get("parceiro"),
+            })
+
+    if dados.get("tem_clientes_adicionais"):
+        indices_blocos = sorted({
+            int(match.group(1))
+            for nome in dados
+            if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
+        })
+        for indice_bloco in indices_blocos:
+            cliente = dados.get(f"cliente_ad_{indice_bloco}")
+            indices_itens = sorted({
+                int(match.group(1))
+                for nome in dados
+                if (match := re.fullmatch(rf"sku_{indice_bloco}_(\d+)", nome))
+            })
+            for indice_item in indices_itens:
+                sufixo = f"_{indice_bloco}_{indice_item}"
+                sku = dados.get(f"sku{sufixo}")
+                quantidade = dados.get(f"quantidade{sufixo}")
+                if sku and quantidade:
+                    itens.append({
+                        "sku": sku,
+                        "quantidade": quantidade,
+                        "preco_unitario": dados.get(f"preco_unitario{sufixo}"),
+                        "parceiro": cliente,
+                    })
+    return itens
+
+
+def _validar_saldo_apos_exclusao(ids):
+    """Impede que excluir movimentações deixe algum SKU/depósito negativo
+    (ex.: apagar uma entrada que já foi consumida por vendas)."""
+    from main.views.services.calcular_saldo_service import CalcularSaldoService
+
+    afetados = (
+        Movimentacao.objects.filter(id__in=ids)
+        .exclude(tipo="ORCAMENTO")
+        .select_related("sku", "deposito")
+    )
+    for chave in {(m.sku, m.deposito) for m in afetados}:
+        sku, deposito = chave
+        saldo = CalcularSaldoService.executar(
+            sku=sku, deposito=deposito, excluindo_ids=ids
+        )
+        if saldo < 0:
+            raise EstoqueError(
+                f"Exclusão bloqueada: o saldo de {sku} em {deposito} ficaria "
+                f"{saldo}. Registre um ajuste em vez de excluir."
+            )
+
+
 def _rotulo_sku(sku):
     """Usa o rótulo canônico do SKU, incluindo medida e cor quando definidos."""
     return str(sku)
@@ -282,52 +355,7 @@ class RegistrarSaidaView(BaseRegistrarMovimentacaoView):
         return context
 
     def processar(self, dados):
-        itens = [{"sku": dados["sku"], "quantidade": dados["quantidade"],
-                  "preco_unitario": dados.get("preco_unitario") or None,
-                  "parceiro": dados.get("parceiro")}]
-        indices_principais = sorted({
-            int(match.group(1))
-            for nome in dados
-            if (match := re.fullmatch(r"sku_(\d+)", nome))
-        })
-        for indice in indices_principais:
-            sku = dados.get(f"sku_{indice}")
-            quantidade = dados.get(f"quantidade_{indice}")
-            if sku and quantidade:
-                itens.append({
-                    "sku": sku,
-                    "quantidade": quantidade,
-                    "preco_unitario": dados.get(f"preco_unitario_{indice}"),
-                    "parceiro": dados.get("parceiro"),
-                })
-
-        if dados.get("tem_clientes_adicionais"):
-            indices_blocos = sorted({
-                int(match.group(1))
-                for nome in dados
-                if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
-            })
-            for indice_bloco in indices_blocos:
-                cliente = dados.get(f"cliente_ad_{indice_bloco}")
-                indices_itens = sorted({
-                    int(match.group(1))
-                    for nome in dados
-                    if (match := re.fullmatch(
-                        rf"sku_{indice_bloco}_(\d+)", nome
-                    ))
-                })
-                for indice_item in indices_itens:
-                    sufixo = f"_{indice_bloco}_{indice_item}"
-                    sku = dados.get(f"sku{sufixo}")
-                    quantidade = dados.get(f"quantidade{sufixo}")
-                    if sku and quantidade:
-                        itens.append({
-                            "sku": sku,
-                            "quantidade": quantidade,
-                            "preco_unitario": dados.get(f"preco_unitario{sufixo}"),
-                            "parceiro": cliente,
-                        })
-
+        itens = _itens_formulario_saida(dados)
         RegistrarSaidaService.executar_varios(
             itens=itens, deposito=dados["deposito"], origem=dados["origem"],
             usuario=self.request.user if self.request.user.is_authenticated else None,
@@ -418,10 +446,9 @@ class RegistrarProducaoView(BaseRegistrarMovimentacaoView):
 class MovimentacaoDeleteView(LoginRequiredMixin, DeleteView):
     """Exclui uma movimentação (com página de confirmação).
 
-    No caso de uma produção, a entrada fica vinculada à saída
-    (movimentacao_origem); excluímos o PAR junto para o saldo continuar
-    consistente. Em qualquer outro caso, apenas a movimentação escolhida é
-    removida — o saldo é sempre recalculado a partir do histórico restante.
+    Remove só a movimentação escolhida (num pedido, só aquele item). Exceção:
+    produção é um par vinculado (movimentacao_origem) e sai junto. A exclusão
+    é bloqueada se deixar algum SKU/depósito com saldo negativo.
     """
 
     model = Movimentacao
@@ -439,53 +466,53 @@ class MovimentacaoDeleteView(LoginRequiredMixin, DeleteView):
         return reverse_lazy("movimentacoes")
 
     def form_valid(self, form):
-        with transaction.atomic():
-            alvo = self.get_object()
-            pedido = alvo.pedido if alvo.pedido_id else None
-            ids = {alvo.pk}
-            if alvo.movimentacao_origem_id:
-                ids.add(alvo.movimentacao_origem_id)
-            # Estornos/vinculados apontam para esta movimentação
-            ids.update(alvo.estornos.values_list("id", flat=True))
-            if alvo.pedido_id:
-                ids.update(alvo.pedido.itens.values_list("id", flat=True))
-            # Desfaz o vínculo (movimentacao_origem) antes de apagar, pois o
-            # campo é on_delete=PROTECT — evita ProtectedError ao excluir o par.
-            Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
-            Movimentacao.objects.filter(id__in=ids).delete()
-            if pedido:
-                pedido.delete()
+        alvo = self.get_object()
+        # Remove só o item escolhido. Exceção: produção é um par (saída da
+        # matéria-prima + entrada do produto) e sai sempre junto.
+        ids = {alvo.pk}
+        if alvo.movimentacao_origem_id:
+            ids.add(alvo.movimentacao_origem_id)
+        ids.update(alvo.estornos.values_list("id", flat=True))
+        pedido = alvo.pedido if alvo.pedido_id else None
+        try:
+            with transaction.atomic():
+                _validar_saldo_apos_exclusao(ids)
+                Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
+                Movimentacao.objects.filter(id__in=ids).delete()
+                # Pedido que ficou sem itens deixa de existir.
+                if pedido and not pedido.itens.exists():
+                    pedido.delete()
+        except EstoqueError as erro:
+            messages.error(self.request, str(erro))
+            return redirect(self.get_success_url())
         messages.success(self.request, "Movimentação excluída com sucesso.")
         return redirect(self.get_success_url())
 
 
 class RegistrarOrcamentoView(LoginRequiredMixin, View):
-    """Cria orçamento sem baixar estoque; a efetivação valida o saldo."""
+    """Cria orçamento sem baixar estoque; a efetivação valida o saldo.
 
-    template_name = "main/registrar_movimentacao.html"
+    Usa o mesmo formulário/tela da saída (vários itens e vários clientes).
+    """
+
+    template_name = "main/saida_movimentacao.html"
 
     def get(self, request):
-        from main.forms import MovimentacaoSaidaForm
-
         return self._render(request, MovimentacaoSaidaForm())
 
     def post(self, request):
-        from main.forms import MovimentacaoSaidaForm
         from main.views.services.registrar_orcamento_service import RegistrarOrcamentoService
 
         dados_post = request.POST.copy()
-        dados_post["origem"] = "ORCAMENTO"
+        # O campo origem fica oculto no modo orçamento; o service fixa ORCAMENTO.
+        dados_post["origem"] = "VENDA"
         form = MovimentacaoSaidaForm(dados_post)
         if not form.is_valid():
             return self._render(request, form)
         dados = form.cleaned_data
         try:
             RegistrarOrcamentoService.executar_varios(
-                itens=[{
-                    "sku": dados["sku"],
-                    "quantidade": dados["quantidade"],
-                    "preco_unitario": dados.get("preco_unitario"),
-                }],
+                itens=_itens_formulario_saida(dados),
                 deposito=dados["deposito"],
                 usuario=request.user,
                 parceiro=dados.get("parceiro"),
@@ -504,6 +531,19 @@ class RegistrarOrcamentoView(LoginRequiredMixin, View):
         return render(request, self.template_name, {
             "form": form,
             "titulo": "Novo orçamento",
+            "eh_orcamento": True,
+            "skus_opcoes": [
+                {"pk": sku.pk, "rotulo": _rotulo_sku(sku)}
+                for sku in SKU.objects.select_related("produto").order_by(
+                    "produto__nome", "codigo"
+                )
+            ],
+            "clientes_opcoes": [
+                {"pk": cliente.pk, "rotulo": str(cliente)}
+                for cliente in Parceiro.objects.filter(
+                    tipo__in=("CLIENTE", "AMBOS")
+                ).order_by("razao_social")
+            ],
         })
 
 
@@ -567,7 +607,11 @@ class PedidoDeleteView(LoginRequiredMixin, View):
         from main.views.services.excluir_pedido_service import ExcluirPedidoService
 
         pedido = get_object_or_404(Pedido, pk=pk)
-        ExcluirPedidoService.executar(pedido)
+        try:
+            ExcluirPedidoService.executar(pedido)
+        except EstoqueError as erro:
+            messages.error(request, str(erro))
+            return redirect("pedidos")
         messages.success(request, "Pedido excluído com sucesso.")
         return redirect("pedidos")
 
@@ -615,9 +659,11 @@ class PedidoUpdateView(LoginRequiredMixin, View):
         if deposito is None:
             messages.error(request, "Selecione um depósito válido.")
             return self._render(request, pedido)
-        dados_post = request.POST.copy()
-        dados_post["origem"] = "ORCAMENTO"
-        itens = _itens_pedido_post(dados_post, pedido=pedido)
+        try:
+            itens = _itens_pedido_post(request.POST, pedido=pedido)
+        except EstoqueError as erro:
+            messages.error(request, str(erro))
+            return self._render(request, pedido)
         if not itens:
             messages.error(request, "O pedido deve ter pelo menos um item válido.")
             return self._render(request, pedido)
@@ -703,37 +749,64 @@ class DesvincularClienteEntradaView(LoginRequiredMixin, View):
 
 
 def _itens_pedido_post(dados, pedido=None):
-    """Extrai linhas tradicionais ou dinamicamente numeradas do POST."""
+    """Extrai os itens do POST da edição de pedido.
+
+    Lê a linha tradicional (`sku`), as linhas numeradas do cliente principal
+    (`sku_N`) e, se "Tem clientes adicionais" estiver marcado, os blocos de
+    clientes adicionais (`cliente_ad_B` + `sku_B_N`). Cada item carrega o seu
+    cliente; sem isso a edição apagava os itens dos clientes adicionais.
+    """
     import re
 
-    itens = []
     campos = set(dados.keys())
+    linhas = []  # (sufixo, parceiro)
     if "sku" in campos:
-        indices = [None]
-        indices += sorted(
-            int(match.group(1)) for nome in campos
-            if (match := re.fullmatch(r"sku_(\d+)", nome))
-        )
-    else:
-        indices = sorted(
-            int(match.group(1)) for nome in campos
-            if (match := re.fullmatch(r"sku_(\d+)", nome))
-        )
+        linhas.append(("", None))
+    indices_principais = sorted(
+        int(match.group(1)) for nome in campos
+        if (match := re.fullmatch(r"sku_(\d+)", nome))
+    )
+    linhas += [(f"_{indice}", None) for indice in indices_principais]
 
-    for indice in indices:
-        sufixo = "" if indice is None else f"_{indice}"
+    if dados.get("tem_clientes_adicionais") in ("on", "true", "True", "1"):
+        blocos = sorted(
+            int(match.group(1)) for nome in campos
+            if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
+        )
+        for bloco in blocos:
+            cliente_id = dados.get(f"cliente_ad_{bloco}")
+            cliente = Parceiro.objects.filter(
+                pk=cliente_id, tipo__in=("CLIENTE", "AMBOS")
+            ).first() if cliente_id and str(cliente_id).isdigit() else None
+            indices = sorted(
+                int(match.group(1)) for nome in campos
+                if (match := re.fullmatch(rf"sku_{bloco}_(\d+)", nome))
+            )
+            tem_item = any(
+                dados.get(f"sku_{bloco}_{i}") or dados.get(f"quantidade_{bloco}_{i}")
+                for i in indices
+            )
+            if tem_item and cliente is None:
+                raise EstoqueError(f"Escolha o cliente do bloco adicional {bloco}.")
+            linhas += [(f"_{bloco}_{i}", cliente) for i in indices]
+
+    itens = []
+    for sufixo, parceiro in linhas:
         sku_id = dados.get(f"sku{sufixo}")
         quantidade_raw = dados.get(f"quantidade{sufixo}")
         if not sku_id and not quantidade_raw:
             continue
-        sku = SKU.objects.filter(pk=sku_id).first()
+        sku = SKU.objects.filter(pk=sku_id).first() if str(sku_id).isdigit() else None
         if sku is None or not quantidade_raw:
             raise EstoqueError("Informe um SKU e a quantidade para cada item.")
         try:
             quantidade = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01")).clean(quantidade_raw)
             preco_raw = dados.get(f"preco_unitario{sufixo}")
-            preco = forms.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False).clean(preco_raw) if preco_raw else None
+            preco = forms.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False).clean(preco_raw) if preco_raw not in (None, "") else None
         except ValidationError as erro:
             raise EstoqueError("Quantidade ou preço inválido.") from erro
-        itens.append({"sku": sku, "quantidade": quantidade, "preco_unitario": preco})
+        itens.append({
+            "sku": sku, "quantidade": quantidade, "preco_unitario": preco,
+            "parceiro": parceiro,
+        })
     return itens

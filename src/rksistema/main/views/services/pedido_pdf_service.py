@@ -12,9 +12,9 @@ Rode os testes com:
     python manage.py test main.test_pedido_pdf
 """
 
-from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
+from django.utils import timezone
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_RIGHT
@@ -143,7 +143,7 @@ def _cabecalho(titulo, subtitulo):
     return [
         Paragraph("RK Embalagens — Gestão de estoque", _estilos()["marca"]),
         Paragraph(
-            f"Emitido: {datetime.now():%d/%m/%Y %H:%M}",
+            f"Emitido: {timezone.localtime():%d/%m/%Y %H:%M}",
             _estilos()["subtitulo"],
         ),
         Spacer(1, 2 * mm),
@@ -175,7 +175,7 @@ def _datos_pedido(movimentacao, estilos=None):
         ),
         _fila_rotulo_valor(
             "Data da movimentação",
-            f"{movimentacao.data_movimentacao:%d/%m/%Y %H:%M}",
+            f"{timezone.localtime(movimentacao.data_movimentacao):%d/%m/%Y %H:%M}",
             estilos,
         ),
     ]
@@ -267,7 +267,7 @@ def _pie_pagina(canvas, doc):
     canvas.drawCentredString(
         A4[0] / 2,
         9 * mm,
-        f"RK Embalagens · Página {doc.page} · Emitido {datetime.now():%d/%m/%Y %H:%M}",
+        f"RK Embalagens · Página {doc.page} · Emitido {timezone.localtime():%d/%m/%Y %H:%M}",
     )
     canvas.restoreState()
 
@@ -435,7 +435,7 @@ def _conteudo_via(
             Paragraph("SEM VALOR FISCAL — SUJEITO A APROVAÇÃO", s["celula_bold"])
         )
     conteudo.append(
-        Paragraph(f"Emitido: {datetime.now():%d/%m/%Y %H:%M}", s["subtitulo"])
+        Paragraph(f"Emitido: {timezone.localtime():%d/%m/%Y %H:%M}", s["subtitulo"])
     )
     conteudo.append(Spacer(1, 1 * mm))
     conteudo.append(dupla)
@@ -604,7 +604,7 @@ def gerar_pdf_relatorio_pedidos(movimentacoes, filtros=None, usuario=None):
         total_valor += total_linha
         filas.append(
             [
-                Paragraph(f"{m.data_movimentacao:%d/%m/%Y %H:%M}", s["celula"]),
+                Paragraph(f"{timezone.localtime(m.data_movimentacao):%d/%m/%Y %H:%M}", s["celula"]),
                 Paragraph(f"#{m.pk}", s["celula"]),
                 Paragraph(m.parceiro.razao_social if m.parceiro else "—", s["celula"]),
                 Paragraph(_descricao_sku(m.sku), s["celula"]),

@@ -4,7 +4,7 @@ Testes da produção com cliente destino e do painel "Saldos por cliente".
 A produção pode informar um cliente (parceiro); o cliente é gravado na ENTRADA
 do produto acabado. Em /estoque/, o saldo por cliente de um SKU é:
 
-    entradas de PRODUCAO destinadas − saídas de pedidos explicitamente reservados
+    entradas de PRODUCAO destinadas − saídas de pedidos explicitamente reservados (exceto cancelados) + ajustes
 
 apenas para parceiros tipo CLIENTE/AMBOS. Itens de orçamento (delta 0) nunca
 entram nessa conta.
@@ -213,7 +213,7 @@ class ProducaoClienteTestCase(TestCase):
             sku=self.sku_pa,
             deposito=self.deposito,
             quantidade=Decimal("10"),
-            origem="OUTRA",
+            origem="AJUSTE_INVENTARIO",
             usuario=self.usuario,
         )
         # Reserva 8 ao cliente: 5 destinados − 8 = −3.
@@ -243,7 +243,7 @@ class ProducaoClienteTestCase(TestCase):
             sku=self.sku_pa,
             deposito=self.deposito,
             quantidade=Decimal("20"),
-            origem="OUTRA",
+            origem="AJUSTE_INVENTARIO",
             usuario=self.usuario,
         )
         RegistrarSaidaService.executar(
@@ -398,7 +398,7 @@ class ProducaoClienteTestCase(TestCase):
             sku=self.sku_pa,
             deposito=self.deposito,
             quantidade=Decimal("10"),
-            origem="OUTRA",
+            origem="AJUSTE_INVENTARIO",
             usuario=self.usuario,
         )
         saida = RegistrarSaidaService.executar(

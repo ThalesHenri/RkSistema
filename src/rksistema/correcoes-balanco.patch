@@ -1,0 +1,1992 @@
+From d5ffb7710cb8a5f2829a910d5b6e426e5c9dfe97 Mon Sep 17 00:00:00 2001
+From: Dennis <dennis@local>
+Date: Tue, 24 Nov 2026 10:57:30 -0300
+Subject: [PATCH 1/2] =?UTF-8?q?Corre=C3=A7=C3=B5es=20de=20balan=C3=A7o:=20?=
+ =?UTF-8?q?edi=C3=A7=C3=A3o=20multi-cliente,=20compet=C3=AAncia,=20cancela?=
+ =?UTF-8?q?dos,=20origens,=20exclus=C3=A3o,=20pre=C3=A7o/custo=20congelado?=
+ =?UTF-8?q?s,=20saldo=20por=20cliente,=20timezone?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DcKFGWafovohYCpHQWKAGo
+---
+ CORRECOES_BALANCO.md                          |  48 ++++
+ main/forms.py                                 |   4 +
+ main/management/__init__.py                   |   0
+ main/management/commands/__init__.py          |   0
+ main/management/commands/auditar_dados.py     |  88 ++++++
+ .../0012_movimentacao_custo_unitario.py       |  27 ++
+ ...13_congelar_precos_e_sincronizar_status.py |  55 ++++
+ main/models/movimentacao.py                   |  20 ++
+ main/test_dashboard.py                        |   4 +
+ main/test_pedido_pdf.py                       |  10 +-
+ main/test_preco_status.py                     |   6 +-
+ main/test_producao_cliente.py                 |  15 +-
+ main/test_regressao_balanco.py                | 239 ++++++++++++++++
+ main/views/movimentacao_views.py              |  57 +++-
+ main/views/pages/dashboard.py                 |  74 ++---
+ main/views/pages/estoque.py                   | 267 +++++++++++-------
+ .../registrar_entrada_serializer.py           |   4 +-
+ .../serializers/registrar_saida_serializer.py |  11 +-
+ main/views/services/calcular_saldo_service.py |   4 +-
+ .../calcular_saldos_clientes_service.py       |  26 +-
+ main/views/services/editar_pedido_service.py  |  39 ++-
+ main/views/services/excluir_pedido_service.py |  18 ++
+ main/views/services/pedido_pdf_service.py     |  12 +-
+ .../services/registrar_entrada_service.py     |   7 +-
+ .../views/services/registrar_saida_service.py |  45 ++-
+ restApi/settings.py                           |   2 +-
+ 26 files changed, 886 insertions(+), 196 deletions(-)
+ create mode 100644 CORRECOES_BALANCO.md
+ create mode 100644 main/management/__init__.py
+ create mode 100644 main/management/commands/__init__.py
+ create mode 100644 main/management/commands/auditar_dados.py
+ create mode 100644 main/migrations/0012_movimentacao_custo_unitario.py
+ create mode 100644 main/migrations/0013_congelar_precos_e_sincronizar_status.py
+ create mode 100644 main/test_regressao_balanco.py
+
+diff --git a/CORRECOES_BALANCO.md b/CORRECOES_BALANCO.md
+new file mode 100644
+index 0000000..e64f741
+--- /dev/null
++++ b/CORRECOES_BALANCO.md
+@@ -0,0 +1,48 @@
++# Correções de balanço (auditoria nov/2026)
++
++## Deploy
++
++```bash
++cp db.sqlite3 db.sqlite3.bkp-$(date +%F)      # 1. backup
++python manage.py migrate                       # 2. 0012 (custo_unitario) + 0013 (backfill)
++python manage.py auditar_dados                 # 3. relatório somente leitura
++python manage.py test main                     # 4. suíte
++```
++
++A migração `0013` grava em cada saída o custo **atual** do SKU (não existe histórico de
++custo no banco) e, nas vendas sem preço negociado, o preço de tabela **atual**: os
++números de hoje não mudam, mas deixam de mudar quando o SKU for reajustado. Ela também
++copia para `Pedido.status_pedido` o status dos itens quando todos concordam.
++
++## O que mudou
++
++| # | Problema | Correção |
++|---|---|---|
++| 1 | Editar pedido multi-cliente apagava os itens dos clientes adicionais | `_itens_pedido_post` lê os blocos `cliente_ad_B`/`sku_B_N` e o cliente de cada item |
++| 2 | Edição mudava a data de competência (receita migrava de período) | Itens recriados herdam `data_movimentacao` e `custo_unitario` originais |
++| 3 | Pedido CANCELADO continuava no faturamento | Excluído do faturamento, do nº de pedidos e do saldo destinado; o **estoque não volta sozinho** (devolução = entrada explícita) |
++| 4 | Origem livre (saída como ORCAMENTO, entrada como PRODUCAO…) | Origens restritas em forms, serializers **e services** (`ORIGENS_ENTRADA`/`ORIGENS_SAIDA`) |
++| 5 | Exclusão deixava saldo negativo | Exclusão validada; bloqueada com mensagem se algum SKU/depósito ficaria < 0 |
++| 6 | Excluir uma linha apagava o pedido inteiro | Remove só o item (produção continua em par); pedido vazio é removido |
++| 7 | Lucro/receita usavam preço e custo **atuais** do SKU | `Movimentacao.custo_unitario` + `preco_unitario` congelados na venda |
++| 8 | Preço R$ 0,00 virava preço de tabela | `is not None` em vez de `or None` |
++| 9 | `lucro_faturado` ignorava filtros; nº de pedidos usava outra data | Tudo sai da mesma base de itens (filtros + período + sem cancelados) |
++| 10 | Saldo por cliente mudava com o filtro de depósito | Ajuste sem depósito é global e vale em qualquer visão |
++| 11 | Venda sem "reservar" não abatia o saldo destinado | Toda venda abate, **a partir da 1ª produção destinada** daquele SKU ao cliente |
++| 12 | Orçamento gravava só o 1º item; API de orçamento inexistente; API listava itens de orçamento | Orçamento usa a tela de saída (multi-item/multi-cliente); `POST /api/movimentacoes/orcamento/` e `/{id}/efetivar/`; listagem exclui ORCAMENTO |
++| 13 | `TIME_ZONE='UTC'`: vendas após 21h caíam no dia seguinte | `America/Recife`; PDFs usam `timezone.localtime` |
++
++## Testes
++
++- `main/test_regressao_balanco.py` — 17 regressões, uma por cenário acima.
++- Testes existentes ajustados onde a regra de negócio mudou de propósito
++  (preço congelado, toda venda abate saldo destinado, competência pela data do item).
++- Pendente, fora do escopo de balanço: `test_pdf_unico_traz_os_dois_clientes`
++  (cabeçalho "Dados dos clientes" no PDF multi-cliente — layout, os totais estão certos).
++
++## Não feito (decisão consciente)
++
++- `select_for_update` na validação de saldo: no SQLite o lock de escrita já serializa;
++  obrigatório se migrar para Postgres.
++- Frete continua como SKU (decisão do cliente). Ele exige uma entrada de estoque
++  fictícia e entra no faturamento com custo 0, o que infla a margem.
+diff --git a/main/forms.py b/main/forms.py
+index 89b97d5..3f7028f 100644
+--- a/main/forms.py
++++ b/main/forms.py
+@@ -13,6 +13,8 @@ from main.models import (
+ )
+ from main.models.movimentacao import (
+     ORIGEM_MOVIMENTACAO_CHOICES,
++    ORIGEM_ENTRADA_CHOICES,
++    ORIGEM_SAIDA_CHOICES,
+     STATUS_PEDIDO_CHOICES,
+     FORMA_PAGAMENTO_CHOICES,
+ )
+@@ -147,6 +149,7 @@ class _MovimentacaoForm(forms.Form):
+ class MovimentacaoEntradaForm(_MovimentacaoForm):
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
++        self.fields["origem"].choices = ORIGEM_ENTRADA_CHOICES
+         self.fields["origem"].initial = "COMPRA"
+         self.fields["parceiro"].label = "Fornecedor (opcional)"
+ 
+@@ -179,6 +182,7 @@ class MovimentacaoSaidaForm(_MovimentacaoForm):
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
++        self.fields["origem"].choices = ORIGEM_SAIDA_CHOICES
+         self.fields["origem"].initial = "VENDA"
+         self.fields["parceiro"].label = "Cliente (opcional)"
+         self.itens_adicionais = []
+diff --git a/main/management/__init__.py b/main/management/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/main/management/commands/__init__.py b/main/management/commands/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/main/management/commands/auditar_dados.py b/main/management/commands/auditar_dados.py
+new file mode 100644
+index 0000000..352cde1
+--- /dev/null
++++ b/main/management/commands/auditar_dados.py
+@@ -0,0 +1,88 @@
++"""Auditoria SOMENTE LEITURA da consistência do estoque e do faturamento.
++
++Uso:
++    python manage.py auditar_dados
++
++Não altera nada no banco. Lista os registros que indicam número impreciso,
++para corrigir manualmente (ou com ajustes) depois de validar com o cliente.
++"""
++from collections import defaultdict
++from datetime import timedelta
++from decimal import Decimal
++
++from django.core.management.base import BaseCommand
++from django.db.models import Count, Min
++
++from main.models import Movimentacao, Pedido
++from main.models.movimentacao import ORIGENS_ENTRADA, ORIGENS_SAIDA
++
++ENTRADAS = ("ENTRADA", "AJUSTE_POSITIVO")
++SAIDAS = ("SAIDA", "AJUSTE_NEGATIVO")
++
++
++class Command(BaseCommand):
++    help = "Auditoria somente leitura de inconsistências de estoque/faturamento."
++
++    def secao(self, titulo, linhas):
++        self.stdout.write(self.style.MIGRATE_HEADING(f"\n== {titulo} ({len(linhas)})"))
++        for linha in linhas[:50]:
++            self.stdout.write(f"  {linha}")
++        if len(linhas) > 50:
++            self.stdout.write(f"  ... e mais {len(linhas) - 50}")
++
++    def handle(self, *args, **opts):
++        movs = Movimentacao.objects.exclude(tipo="ORCAMENTO").select_related("sku", "deposito")
++
++        saldos = defaultdict(Decimal)
++        for m in movs:
++            sinal = 1 if m.tipo in ENTRADAS else -1 if m.tipo in SAIDAS else 0
++            saldos[(str(m.sku), str(m.deposito))] += sinal * m.quantidade
++        self.secao("Saldos negativos (SKU / depósito)",
++                   [f"{s} / {d}: {v}" for (s, d), v in saldos.items() if v < 0])
++
++        self.secao("Pedidos editados (itens com data posterior à criação do pedido)", [
++            f"Pedido #{p.pk}: criado {p.criado_em:%d/%m/%Y %H:%M}, itens a partir de {p.primeira:%d/%m/%Y %H:%M}"
++            for p in Pedido.objects.exclude(origem="ORCAMENTO").annotate(primeira=Min("itens__data_movimentacao"))
++            if p.primeira and p.primeira - p.criado_em > timedelta(minutes=5)
++        ])
++
++        divergentes = []
++        for p in Pedido.objects.exclude(origem="ORCAMENTO"):
++            status_itens = set(p.itens.values_list("status_pedido", flat=True))
++            if status_itens and status_itens != {p.status_pedido}:
++                divergentes.append(f"Pedido #{p.pk}: pedido={p.status_pedido} itens={sorted(map(str, status_itens))}")
++        self.secao("Status do pedido diferente do status dos itens", divergentes)
++
++        self.secao("Pedidos marcados como orçamento com itens que movimentam estoque", [
++            f"Pedido #{p.pk}" for p in Pedido.objects.filter(origem="ORCAMENTO", itens__tipo__in=SAIDAS + ENTRADAS).distinct()
++        ])
++
++        self.secao("Entradas com origem não permitida (fora de produção)", [
++            f"Mov #{m.pk} {m.sku} origem={m.origem} qtd={m.quantidade}"
++            for m in Movimentacao.objects.filter(tipo="ENTRADA").exclude(origem__in=ORIGENS_ENTRADA)
++            .exclude(origem="PRODUCAO", movimentacao_origem__isnull=False).select_related("sku")
++        ])
++        self.secao("Saídas com origem não permitida (fora de produção)", [
++            f"Mov #{m.pk} {m.sku} origem={m.origem} qtd={m.quantidade}"
++            for m in Movimentacao.objects.filter(tipo="SAIDA").exclude(origem__in=ORIGENS_SAIDA)
++            .exclude(origem="PRODUCAO").select_related("sku")
++        ])
++
++        self.secao("Produções sem par (entrada sem saída de MP ou vice-versa)", [
++            f"Mov #{m.pk} {m.tipo} {m.sku}" for m in Movimentacao.objects.filter(origem="PRODUCAO")
++            .select_related("sku")
++            if (m.tipo == "ENTRADA" and not m.movimentacao_origem_id)
++            or (m.tipo == "SAIDA" and not m.estornos.exists())
++        ])
++
++        self.secao("Vendas sem preço ou sem custo congelado (lucro depende do cadastro atual)", [
++            f"Mov #{m.pk} {m.sku} preço={m.preco_unitario} custo={m.custo_unitario}"
++            for m in Movimentacao.objects.filter(tipo="SAIDA", origem="VENDA").select_related("sku")
++            if m.preco_unitario is None or m.custo_unitario is None
++        ])
++
++        self.secao("Pedidos multi-cliente (conferir se foram editados antes da correção)", [
++            f"Pedido #{p.pk}: {p.n} clientes" for p in Pedido.objects.exclude(origem="ORCAMENTO")
++            .annotate(n=Count("itens__parceiro", distinct=True)).filter(n__gt=1)
++        ])
++        self.stdout.write("\nAuditoria concluída (nenhum dado foi alterado).")
+diff --git a/main/migrations/0012_movimentacao_custo_unitario.py b/main/migrations/0012_movimentacao_custo_unitario.py
+new file mode 100644
+index 0000000..a0444bb
+--- /dev/null
++++ b/main/migrations/0012_movimentacao_custo_unitario.py
+@@ -0,0 +1,27 @@
++# Generated by Django 5.2.17 on 2026-11-24 13:53
++
++import django.core.validators
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("main", "0011_saldo_devedor"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="movimentacao",
++            name="custo_unitario",
++            field=models.DecimalField(
++                blank=True,
++                decimal_places=2,
++                help_text="Custo do SKU congelado no momento da venda. Reajustes posteriores do SKU não alteram o lucro de vendas já registradas.",
++                max_digits=12,
++                null=True,
++                validators=[django.core.validators.MinValueValidator(0)],
++                verbose_name="custo unitário",
++            ),
++        ),
++    ]
+diff --git a/main/migrations/0013_congelar_precos_e_sincronizar_status.py b/main/migrations/0013_congelar_precos_e_sincronizar_status.py
+new file mode 100644
+index 0000000..8ab58c7
+--- /dev/null
++++ b/main/migrations/0013_congelar_precos_e_sincronizar_status.py
+@@ -0,0 +1,55 @@
++"""Backfill do snapshot de preço/custo e sincronização de status.
++
++1. `custo_unitario` das saídas existentes recebe o `preco_custo` ATUAL do SKU.
++   Não existe histórico de custo no banco, então este é o melhor valor
++   disponível; a partir daqui o custo fica congelado e reajustes do SKU não
++   reescrevem mais o lucro passado.
++2. Vendas sem `preco_unitario` recebem o `preco_venda` ATUAL do SKU (é o
++   mesmo valor que o Dashboard já exibia por fallback; nada muda hoje, mas
++   deixa de mudar quando o SKU for reajustado).
++3. `Pedido.status_pedido` passa a refletir o status dos itens quando todos os
++   itens concordam (o status exibido na tela sempre foi o dos itens).
++"""
++
++from django.db import migrations
++
++
++def forward(apps, schema_editor):
++    Movimentacao = apps.get_model("main", "Movimentacao")
++    Pedido = apps.get_model("main", "Pedido")
++
++    for mov in Movimentacao.objects.filter(
++        tipo="SAIDA", custo_unitario__isnull=True
++    ).select_related("sku"):
++        if mov.sku.preco_custo is not None:
++            mov.custo_unitario = mov.sku.preco_custo
++            mov.save(update_fields=["custo_unitario"])
++
++    for mov in Movimentacao.objects.filter(
++        tipo="SAIDA", origem="VENDA", preco_unitario__isnull=True
++    ).select_related("sku"):
++        if mov.sku.preco_venda is not None:
++            mov.preco_unitario = mov.sku.preco_venda
++            mov.save(update_fields=["preco_unitario"])
++
++    for pedido in Pedido.objects.exclude(origem="ORCAMENTO"):
++        status = set(
++            Movimentacao.objects.filter(pedido_id=pedido.pk)
++            .values_list("status_pedido", flat=True)
++        )
++        if len(status) == 1:
++            unico = status.pop()
++            if unico != pedido.status_pedido:
++                pedido.status_pedido = unico
++                pedido.save(update_fields=["status_pedido"])
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("main", "0012_movimentacao_custo_unitario"),
++    ]
++
++    operations = [
++        migrations.RunPython(forward, migrations.RunPython.noop),
++    ]
+diff --git a/main/models/movimentacao.py b/main/models/movimentacao.py
+index 57ea8dc..dc2fec3 100644
+--- a/main/models/movimentacao.py
++++ b/main/models/movimentacao.py
+@@ -25,6 +25,14 @@ ORIGEM_MOVIMENTACAO_CHOICES = [
+     ("ORCAMENTO", "Orçamento"),
+ ]
+ 
++# Origens permitidas em lançamentos manuais (formulários, API e services).
++# PRODUCAO só nasce pelo RegistrarProducaoService (par saída MP + entrada PA)
++# e ORCAMENTO só pelo RegistrarOrcamentoService (não movimenta estoque).
++ORIGENS_ENTRADA = ("COMPRA", "DEVOLUCAO_CLIENTE", "AJUSTE_INVENTARIO")
++ORIGENS_SAIDA = ("VENDA", "PERDA", "DEVOLUCAO_FORNECEDOR", "AJUSTE_INVENTARIO")
++ORIGEM_ENTRADA_CHOICES = [c for c in ORIGEM_MOVIMENTACAO_CHOICES if c[0] in ORIGENS_ENTRADA]
++ORIGEM_SAIDA_CHOICES = [c for c in ORIGEM_MOVIMENTACAO_CHOICES if c[0] in ORIGENS_SAIDA]
++
+ STATUS_PEDIDO_CHOICES = [
+     ("PENDENTE", "Pendente"),
+     ("FATURADO", "Faturado"),
+@@ -84,6 +92,18 @@ class Movimentacao(models.Model):
+         validators=[MinValueValidator(0)],
+         help_text="Preço negociado nesta movimentação (venda). Se vazio, usa o preço atual do SKU.",
+     )
++    custo_unitario = models.DecimalField(
++        "custo unitário",
++        max_digits=12,
++        decimal_places=2,
++        null=True,
++        blank=True,
++        validators=[MinValueValidator(0)],
++        help_text=(
++            "Custo do SKU congelado no momento da venda. Reajustes posteriores "
++            "do SKU não alteram o lucro de vendas já registradas."
++        ),
++    )
+     status_pedido = models.CharField(
+         "status do pedido",
+         max_length=15,
+diff --git a/main/test_dashboard.py b/main/test_dashboard.py
+index 3cea9ed..04b3ed0 100644
+--- a/main/test_dashboard.py
++++ b/main/test_dashboard.py
+@@ -168,9 +168,13 @@ class DashboardNumPedidosTestCase(TestCase):
+     def test_filtro_por_periodo(self):
+         pedido = self._pedido([{"sku": self.sku, "quantidade": Decimal("2")}])
+         # criado_em é auto_now_add; deslocamos via update para sair dos 7 dias.
++        # A competência é a data dos itens (mesma base do faturamento).
+         Pedido.objects.filter(pk=pedido.pk).update(
+             criado_em=pedido.criado_em - timedelta(days=30)
+         )
++        Movimentacao.objects.filter(pedido=pedido).update(
++            data_movimentacao=pedido.criado_em - timedelta(days=30)
++        )
+         self.assertEqual(self._financeiro(periodo="7")["num_pedidos"], 0)
+         self.assertEqual(self._financeiro(periodo="all")["num_pedidos"], 1)
+ 
+diff --git a/main/test_pedido_pdf.py b/main/test_pedido_pdf.py
+index 06277c9..27cbd1f 100644
+--- a/main/test_pedido_pdf.py
++++ b/main/test_pedido_pdf.py
+@@ -209,12 +209,12 @@ class ServicoPedidoPdfTestCase(BasePedidoPdfTestCase):
+         self.assertNotIn(b".831373 .686275 .215686", conteudo)
+ 
+     def test_total_usa_preco_fallback_do_sku(self):
+-        # Sem preço negociado na venda, a prop `valor_total` do modelo volta None
+-        # (por isso o PDF usava "—" na coluna Total). O total deve ser recalculado
+-        # com o preço atual do SKU: 5 x R$ 10,00 = R$ 50,00.
++        # Sem preço negociado, a venda CONGELA o preço de tabela vigente
++        # (5 x R$ 10,00 = R$ 50,00). Reajustar o SKU depois não muda o pedido.
+         saida_sem_preco = self._saida(quantidade="5", preco=None)
+-        self.assertIsNone(saida_sem_preco.preco_unitario)
+-        self.assertIsNone(saida_sem_preco.valor_total)
++        self.assertEqual(saida_sem_preco.preco_unitario, Decimal("10.00"))
++        type(self.sku).objects.filter(pk=self.sku.pk).update(preco_venda=Decimal("99"))
++        saida_sem_preco.refresh_from_db()
+         self.assertEqual(_total(saida_sem_preco), Decimal("50.00"))
+ 
+         pdf = gerar_pdf_pedido(saida_sem_preco, usuario=self.usuario)
+diff --git a/main/test_preco_status.py b/main/test_preco_status.py
+index 19678d4..abffc1b 100644
+--- a/main/test_preco_status.py
++++ b/main/test_preco_status.py
+@@ -157,12 +157,12 @@ class StatusPedidoTestCase(BaseMovimentacaoTestCase):
+         self.assertEqual(saida.preco_unitario, Decimal("8.50"))
+         self.assertEqual(saida.valor_total, Decimal("42.50"))
+ 
+-    def test_saida_sem_preco_fica_nulo(self):
++    def test_saida_sem_preco_congela_preco_de_tabela(self):
+         self._entrada()
+         saida = self._saida()
+         saida.refresh_from_db()
+-        self.assertIsNone(saida.preco_unitario)
+-        self.assertIsNone(saida.valor_total)
++        self.assertEqual(saida.preco_unitario, self.sku.preco_venda)
++        self.assertEqual(saida.custo_unitario, self.sku.preco_custo)
+ 
+ 
+ class AtualizarPrecoStatusAPITestCase(BaseMovimentacaoTestCase):
+diff --git a/main/test_producao_cliente.py b/main/test_producao_cliente.py
+index 754d3c5..7f860b6 100644
+--- a/main/test_producao_cliente.py
++++ b/main/test_producao_cliente.py
+@@ -4,7 +4,7 @@ Testes da produção com cliente destino e do painel "Saldos por cliente".
+ A produção pode informar um cliente (parceiro); o cliente é gravado na ENTRADA
+ do produto acabado. Em /estoque/, o saldo por cliente de um SKU é:
+ 
+-    entradas de PRODUCAO destinadas − saídas de pedidos explicitamente reservados
++    entradas de PRODUCAO destinadas − vendas ao cliente (exceto canceladas) + ajustes
+ 
+ apenas para parceiros tipo CLIENTE/AMBOS. Itens de orçamento (delta 0) nunca
+ entram nessa conta.
+@@ -146,9 +146,10 @@ class ProducaoClienteTestCase(TestCase):
+         self._produzir("5", cliente=self.fornecedor)
+         self.assertEqual(self._painel(), [])
+ 
+-    def test_venda_comum_para_o_mesmo_cliente_nao_abate_saldo_destinado(self):
++    def test_venda_comum_para_o_mesmo_cliente_abate_saldo_destinado(self):
+         self._produzir("5", cliente=self.cliente)
+-        # A venda comum reduz o estoque geral, mas não toca o saldo destinado.
++        # Regra de negócio: TODA venda ao cliente abate o saldo destinado,
++        # marcada como "reservar" ou não.
+         RegistrarSaidaService.executar(
+             sku=self.sku_pa,
+             deposito=self.deposito,
+@@ -159,7 +160,7 @@ class ProducaoClienteTestCase(TestCase):
+         )
+ 
+         item = self._saldo_no_painel(self._painel(), self.cliente, self.sku_pa)
+-        self.assertEqual(item["saldo"], Decimal("5"))
++        self.assertEqual(item["saldo"], Decimal("3"))
+         # O estoque geral foi abatido (2 caixas saíram).
+         self.assertEqual(
+             CalcularSaldoService.executar(sku=self.sku_pa, deposito=self.deposito),
+@@ -213,7 +214,7 @@ class ProducaoClienteTestCase(TestCase):
+             sku=self.sku_pa,
+             deposito=self.deposito,
+             quantidade=Decimal("10"),
+-            origem="OUTRA",
++            origem="AJUSTE_INVENTARIO",
+             usuario=self.usuario,
+         )
+         # Reserva 8 ao cliente: 5 destinados − 8 = −3.
+@@ -243,7 +244,7 @@ class ProducaoClienteTestCase(TestCase):
+             sku=self.sku_pa,
+             deposito=self.deposito,
+             quantidade=Decimal("20"),
+-            origem="OUTRA",
++            origem="AJUSTE_INVENTARIO",
+             usuario=self.usuario,
+         )
+         RegistrarSaidaService.executar(
+@@ -398,7 +399,7 @@ class ProducaoClienteTestCase(TestCase):
+             sku=self.sku_pa,
+             deposito=self.deposito,
+             quantidade=Decimal("10"),
+-            origem="OUTRA",
++            origem="AJUSTE_INVENTARIO",
+             usuario=self.usuario,
+         )
+         saida = RegistrarSaidaService.executar(
+diff --git a/main/test_regressao_balanco.py b/main/test_regressao_balanco.py
+new file mode 100644
+index 0000000..83fab41
+--- /dev/null
++++ b/main/test_regressao_balanco.py
+@@ -0,0 +1,239 @@
++"""Regressões da auditoria de balanço (nov/2026).
++
++Cada teste reproduz um cenário que gerava número impreciso no estoque, no
++faturamento ou no saldo por cliente, e afirma o comportamento correto.
++
++Rode com:
++    python manage.py test main.test_regressao_balanco
++"""
++from datetime import timedelta
++from decimal import Decimal as D
++
++from django.contrib.auth import get_user_model
++from django.test import TestCase
++from django.urls import reverse
++from django.utils import timezone
++
++from main.models import (AjusteSaldoCliente, Categoria, Deposito, Movimentacao,
++                         Parceiro, Pedido, Produto, SKU, UnidadeMedida)
++from main.views.services import (CalcularSaldoService, EstoqueError,
++                                 RegistrarEntradaService, RegistrarProducaoService,
++                                 RegistrarSaidaService)
++from main.views.services.calcular_saldos_clientes_service import CalcularSaldosClientesService
++
++
++class BaseBalanco(TestCase):
++    def setUp(self):
++        self.usuario = get_user_model().objects.create_user("u", password="x")
++        self.client.force_login(self.usuario)
++        cat = Categoria.objects.create(nome="C")
++        un = UnidadeMedida.objects.create(sigla="UN", nome="Un")
++        pa = Produto.objects.create(nome="Caixa", categoria=cat)
++        mp = Produto.objects.create(nome="Chapa", categoria=cat, tipo_produto="MATERIA_PRIMA")
++        self.sku = SKU.objects.create(produto=pa, codigo="CX1", unidade_medida=un,
++                                      preco_custo=D("1"), preco_venda=D("2"))
++        self.sku2 = SKU.objects.create(produto=pa, codigo="CX2", unidade_medida=un,
++                                       preco_custo=D("1"), preco_venda=D("2"))
++        self.mp = SKU.objects.create(produto=mp, codigo="MP1", unidade_medida=un)
++        self.dep = Deposito.objects.create(nome="D")
++        self.a = Parceiro.objects.create(tipo="CLIENTE", razao_social="A", cnpj_cpf="1")
++        self.b = Parceiro.objects.create(tipo="CLIENTE", razao_social="B", cnpj_cpf="2")
++        for sku in (self.sku, self.sku2, self.mp):
++            RegistrarEntradaService.executar(sku=sku, deposito=self.dep,
++                                             quantidade=D("100"), origem="COMPRA")
++
++    def saldo(self, sku):
++        return CalcularSaldoService.executar(sku=sku, deposito=self.dep)
++
++    def fin(self, **params):
++        return self.client.get(reverse("dashboard"), params).context["financeiro"]
++
++    def venda(self, itens, **kw):
++        return RegistrarSaidaService.executar_varios(
++            itens=itens, deposito=self.dep, origem="VENDA", parceiro=self.a, **kw)
++
++
++class EdicaoDePedidoTestCase(BaseBalanco):
++    def test_edicao_preserva_itens_de_clientes_adicionais(self):
++        itens = self.venda([
++            {"sku": self.sku, "quantidade": D("10"), "preco_unitario": D("3")},
++            {"sku": self.sku2, "quantidade": D("20"), "preco_unitario": D("3"), "parceiro": self.b},
++        ])
++        pedido = itens[0].pedido
++        self.client.post(reverse("pedido_editar", args=[pedido.pk]), {
++            "deposito": self.dep.pk, "parceiro": self.a.pk, "status_pedido": "PENDENTE",
++            "sku_1": self.sku.pk, "quantidade_1": "10", "preco_unitario_1": "3",
++            "tem_clientes_adicionais": "on", "cliente_ad_1": self.b.pk,
++            "sku_1_1": self.sku2.pk, "quantidade_1_1": "20", "preco_unitario_1_1": "3",
++        })
++        self.assertEqual(pedido.itens.count(), 2)
++        self.assertEqual(pedido.itens.get(sku=self.sku2).parceiro, self.b)
++        self.assertEqual(self.fin()["faturamento"], D("90"))
++        self.assertEqual(self.saldo(self.sku2), D("80"))
++
++    def test_edicao_nao_muda_competencia_nem_custo(self):
++        itens = self.venda([{"sku": self.sku, "quantidade": D("10"), "preco_unitario": D("3")}])
++        pedido = itens[0].pedido
++        velho = timezone.now() - timedelta(days=60)
++        Movimentacao.objects.filter(pedido=pedido).update(data_movimentacao=velho)
++        SKU.objects.filter(pk=self.sku.pk).update(preco_custo=D("2.5"))
++        self.client.post(reverse("pedido_editar", args=[pedido.pk]), {
++            "deposito": self.dep.pk, "parceiro": self.a.pk, "status_pedido": "ENTREGUE",
++            "sku_1": self.sku.pk, "quantidade_1": "10", "preco_unitario_1": "3",
++        })
++        self.assertEqual(self.fin(periodo="7")["faturamento"], D("0"))
++        item = pedido.itens.get()
++        self.assertEqual(item.data_movimentacao, velho)
++        self.assertEqual(item.custo_unitario, D("1"))  # custo da venda original
++
++    def test_item_invalido_na_edicao_nao_gera_erro_500(self):
++        itens = self.venda([{"sku": self.sku, "quantidade": D("1")}])
++        resp = self.client.post(reverse("pedido_editar", args=[itens[0].pedido_id]), {
++            "deposito": self.dep.pk, "sku_1": "999999", "quantidade_1": "1",
++        })
++        self.assertEqual(resp.status_code, 200)
++
++
++class CanceladoTestCase(BaseBalanco):
++    def test_cancelado_sai_do_faturamento_e_da_contagem(self):
++        itens = self.venda([{"sku": self.sku, "quantidade": D("10"), "preco_unitario": D("3")}])
++        self.client.post(reverse("pedidos_status_em_lote"),
++                         {"pedido_ids": [itens[0].pedido_id], "status_pedido": "CANCELADO"})
++        fin = self.fin()
++        self.assertEqual(fin["faturamento"], D("0"))
++        self.assertEqual(fin["num_pedidos"], 0)
++
++
++class OrigemTestCase(BaseBalanco):
++    def test_saida_nao_aceita_origem_orcamento(self):
++        self.client.post(reverse("movimentacao_saida"), {
++            "sku": self.sku.pk, "deposito": self.dep.pk, "quantidade": "30", "origem": "ORCAMENTO"})
++        self.assertEqual(self.saldo(self.sku), D("100"))
++        self.assertFalse(Pedido.objects.exists())
++
++    def test_entrada_nao_aceita_origem_producao(self):
++        self.client.post(reverse("movimentacao_entrada"), {
++            "sku": self.sku.pk, "deposito": self.dep.pk, "quantidade": "40",
++            "origem": "PRODUCAO", "parceiro": self.a.pk})
++        self.assertEqual(self.saldo(self.sku), D("100"))
++        with self.assertRaises(EstoqueError):
++            RegistrarEntradaService.executar(sku=self.sku, deposito=self.dep,
++                                             quantidade=D("1"), origem="VENDA")
++
++
++class ExclusaoTestCase(BaseBalanco):
++    def test_exclusao_que_deixaria_saldo_negativo_e_bloqueada(self):
++        RegistrarSaidaService.executar(sku=self.mp, deposito=self.dep, quantidade=D("90"), origem="PERDA")
++        entrada = Movimentacao.objects.get(sku=self.mp, tipo="ENTRADA")
++        self.client.post(reverse("movimentacao_delete", args=[entrada.pk]))
++        self.assertTrue(Movimentacao.objects.filter(pk=entrada.pk).exists())
++        self.assertEqual(self.saldo(self.mp), D("10"))
++
++    def test_producao_ja_vendida_nao_pode_ser_excluida(self):
++        par = RegistrarProducaoService.executar(
++            materia_prima=self.mp, quantidade_materia_prima=D("10"),
++            produto_acabado=self.sku, quantidade_produzida=D("50"), deposito=self.dep)
++        self.venda([{"sku": self.sku, "quantidade": D("140")}])
++        self.client.post(reverse("movimentacao_delete", args=[par["entrada"].pk]))
++        self.assertTrue(Movimentacao.objects.filter(pk=par["entrada"].pk).exists())
++
++    def test_excluir_linha_remove_so_o_item(self):
++        itens = self.venda([
++            {"sku": self.sku, "quantidade": D("10"), "preco_unitario": D("3")},
++            {"sku": self.sku2, "quantidade": D("10"), "preco_unitario": D("3")},
++        ])
++        self.client.post(reverse("movimentacao_delete", args=[itens[0].pk]))
++        self.assertEqual(Movimentacao.objects.filter(tipo="SAIDA").count(), 1)
++        self.assertTrue(Pedido.objects.filter(pk=itens[0].pedido_id).exists())
++        self.assertEqual(self.fin()["faturamento"], D("30"))
++        self.client.post(reverse("movimentacao_delete", args=[itens[1].pk]))
++        self.assertFalse(Pedido.objects.exists())
++
++
++class PrecoTestCase(BaseBalanco):
++    def test_reajuste_do_sku_nao_reescreve_o_passado(self):
++        RegistrarSaidaService.executar(sku=self.sku, deposito=self.dep,
++                                       quantidade=D("10"), origem="VENDA")
++        SKU.objects.filter(pk=self.sku.pk).update(preco_venda=D("5"), preco_custo=D("4"))
++        fin = self.fin()
++        self.assertEqual(fin["faturamento"], D("20"))
++        self.assertEqual(fin["lucro"], D("10"))
++
++    def test_preco_zero_e_bonificacao(self):
++        self.client.post(reverse("movimentacao_saida"), {
++            "sku": self.sku.pk, "deposito": self.dep.pk, "quantidade": "5",
++            "origem": "VENDA", "preco_unitario": "0"})
++        self.assertEqual(Movimentacao.objects.get(tipo="SAIDA").preco_unitario, D("0"))
++        self.assertEqual(self.fin()["faturamento"], D("0"))
++
++    def test_lucro_faturado_respeita_filtro_de_sku(self):
++        itens = self.venda([
++            {"sku": self.sku, "quantidade": D("10"), "preco_unitario": D("3")},
++            {"sku": self.sku2, "quantidade": D("10"), "preco_unitario": D("3")},
++        ])
++        self.client.post(reverse("pedidos_status_em_lote"),
++                         {"pedido_ids": [itens[0].pedido_id], "status_pedido": "FATURADO"})
++        fin = self.fin(sku=self.sku.pk)
++        self.assertEqual(fin["lucro"], D("20"))
++        self.assertEqual(fin["lucro_faturado"], D("20"))
++
++
++class SaldoClienteVendaAnteriorTestCase(BaseBalanco):
++    def test_venda_anterior_a_producao_destinada_nao_abate(self):
++        # Caso real (Pizzaria D'Italia): vendeu do estoque geral em setembro e
++        # só em outubro passou a ter produção destinada.
++        venda = self.venda([{"sku": self.sku, "quantidade": D("30")}])[0]
++        Movimentacao.objects.filter(pk=venda.pk).update(
++            data_movimentacao=timezone.now() - timedelta(days=20))
++        RegistrarProducaoService.executar(
++            materia_prima=self.mp, quantidade_materia_prima=D("10"),
++            produto_acabado=self.sku, quantidade_produzida=D("50"),
++            deposito=self.dep, parceiro=self.a)
++        self.assertEqual(CalcularSaldosClientesService.saldo_atual(
++            parceiro_id=self.a.pk, sku_id=self.sku.pk), D("50"))
++
++
++class SaldoClienteTestCase(BaseBalanco):
++    def setUp(self):
++        super().setUp()
++        RegistrarProducaoService.executar(
++            materia_prima=self.mp, quantidade_materia_prima=D("10"),
++            produto_acabado=self.sku, quantidade_produzida=D("50"),
++            deposito=self.dep, parceiro=self.a)
++
++    def destinado(self, **kw):
++        return CalcularSaldosClientesService.saldo_atual(
++            parceiro_id=self.a.pk, sku_id=self.sku.pk, **kw)
++
++    def test_ajuste_global_vale_com_e_sem_filtro_de_deposito(self):
++        AjusteSaldoCliente.objects.create(parceiro=self.a, sku=self.sku, delta=D("-20"))
++        self.assertEqual(self.destinado(), D("30"))
++        self.assertEqual(self.destinado(deposito_id=self.dep.pk), D("30"))
++
++    def test_toda_venda_ao_cliente_abate_exceto_cancelada(self):
++        itens = self.venda([{"sku": self.sku, "quantidade": D("30")}])
++        self.assertEqual(self.destinado(), D("20"))
++        self.client.post(reverse("pedidos_status_em_lote"),
++                         {"pedido_ids": [itens[0].pedido_id], "status_pedido": "CANCELADO"})
++        self.assertEqual(self.destinado(), D("50"))
++
++
++class ApiTestCase(BaseBalanco):
++    def test_listagem_da_api_nao_traz_itens_de_orcamento(self):
++        from rest_framework.test import APIClient
++        api = APIClient()
++        api.force_authenticate(self.usuario)
++        api.post("/api/movimentacoes/orcamento/", {
++            "sku": self.sku.pk, "deposito": self.dep.pk, "quantidade": "4"}, format="json")
++        tipos = {m["tipo"] for m in api.get("/api/movimentacoes/").json()}
++        self.assertNotIn("ORCAMENTO", tipos)
++
++    def test_api_saida_rejeita_origem_de_entrada(self):
++        from rest_framework.test import APIClient
++        api = APIClient()
++        api.force_authenticate(self.usuario)
++        resp = api.post("/api/movimentacoes/saida/", {
++            "sku": self.sku.pk, "deposito": self.dep.pk, "quantidade": "1",
++            "origem": "ORCAMENTO"}, format="json")
++        self.assertEqual(resp.status_code, 400)
++        self.assertEqual(self.saldo(self.sku), D("100"))
+diff --git a/main/views/movimentacao_views.py b/main/views/movimentacao_views.py
+index b667c08..f320adb 100644
+--- a/main/views/movimentacao_views.py
++++ b/main/views/movimentacao_views.py
+@@ -12,6 +12,9 @@ from main.views.serializers.registrar_entrada_serializer import RegistrarEntrada
+ from main.views.serializers.registrar_saida_serializer import RegistrarSaidaSerializer
+ from main.views.serializers.registrar_producao_serializer import RegistrarProducaoSerializer
+ from main.views.serializers.atualizar_preco_status_serializer import AtualizarPrecoStatusSerializer
++from main.views.serializers.registrar_orcamento_serializer import RegistrarOrcamentoSerializer
++from main.views.services.registrar_orcamento_service import RegistrarOrcamentoService
++from main.views.services.efetivar_orcamento_service import EfetivarOrcamentoService
+ from main.views.services.registrar_entrada_service import RegistrarEntradaService
+ from main.views.services.registrar_saida_service import RegistrarSaidaService
+ from main.views.services.registrar_producao_service import RegistrarProducaoService
+@@ -28,10 +31,17 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
+     A criação em si nunca é genérica — sempre passa por um dos services.
+     """
+ 
+-    queryset = Movimentacao.objects.all()
+     serializer_class = MovimentacaoSerializer
+     permission_classes = [IsAuthenticated]
+ 
++    def get_queryset(self):
++        qs = Movimentacao.objects.all()
++        # Itens de orçamento não são estoque: ficam fora da listagem (quem
++        # soma a API não pode contá-los). A action `efetivar` precisa deles.
++        if self.action != "efetivar":
++            qs = qs.exclude(tipo="ORCAMENTO")
++        return qs
++
+     @action(detail=False, methods=["post"])
+     def entrada(self, request):
+         entrada = RegistrarEntradaSerializer(data=request.data)
+@@ -155,6 +165,7 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
+                 usuario=usuario,
+                 documento=dados.get("documento", ""),
+                 observacao=dados.get("observacao", ""),
++                parceiro=dados.get("parceiro"),
+             )
+         except EstoqueError as erro:
+             return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
+@@ -166,3 +177,47 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
+             ],
+             status=status.HTTP_201_CREATED,
+         )
++
++    @action(detail=False, methods=["post"])
++    def orcamento(self, request):
++        """Cria um orçamento (pedido simulado — não movimenta estoque)."""
++        entrada = RegistrarOrcamentoSerializer(data=request.data)
++        entrada.is_valid(raise_exception=True)
++        dados = entrada.validated_data
++        itens = dados.get("itens") or [{
++            "sku": dados["sku"],
++            "quantidade": dados["quantidade"],
++            "preco_unitario": dados.get("preco_unitario"),
++        }]
++        try:
++            movimentacoes = RegistrarOrcamentoService.executar_varios(
++                itens=itens, deposito=dados["deposito"], usuario=request.user,
++                parceiro=dados.get("parceiro"), documento=dados.get("documento", ""),
++                observacao=dados.get("observacao", ""),
++                forma_pagamento=dados.get("forma_pagamento"),
++                prazo_pagamento=dados.get("prazo_pagamento", ""),
++            )
++        except EstoqueError as erro:
++            return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
++        return Response(
++            MovimentacaoSerializer(movimentacoes, many=True).data,
++            status=status.HTTP_201_CREATED,
++        )
++
++    @action(detail=True, methods=["post"])
++    def efetivar(self, request, pk=None):
++        """Efetiva o orçamento ao qual este item pertence."""
++        item = self.get_object()
++        if item.tipo != "ORCAMENTO" or not item.pedido_id:
++            return Response(
++                {"detail": "Esta movimentação não é item de um orçamento."},
++                status=status.HTTP_400_BAD_REQUEST,
++            )
++        try:
++            pedido = EfetivarOrcamentoService.executar(item.pedido, usuario=request.user)
++        except EstoqueError as erro:
++            return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
++        return Response(
++            MovimentacaoSerializer(pedido.itens.first()).data,
++            status=status.HTTP_201_CREATED,
++        )
+diff --git a/main/views/pages/dashboard.py b/main/views/pages/dashboard.py
+index 2695fe3..6126642 100644
+--- a/main/views/pages/dashboard.py
++++ b/main/views/pages/dashboard.py
+@@ -149,9 +149,8 @@ class DashboardView(LoginRequiredMixin, TemplateView):
+     # ------------------------------------------------------------------
+     # Métricas financeiras: faturamento, lucro bruto e margem
+     #
+-    # O faturamento de cada saída usa o preço NEGOCIADO na movimentação
+-    # (preco_unitario) quando informado; senão, cai para o preco_venda
+-    # ATUAL do SKU. O custo usa o preco_custo atual do SKU.
++    # Faturamento/custo usam preço e custo congelados na própria venda
++    # (preco_unitario / custo_unitario). Pedidos CANCELADOS ficam de fora.
+     # ------------------------------------------------------------------
+     def _resumo_financeiro(self, parceiro=None, produto=None, sku=None):
+         periodo_raw = self.request.GET.get("periodo", "all")
+@@ -163,7 +162,11 @@ class DashboardView(LoginRequiredMixin, TemplateView):
+             except (TypeError, ValueError):
+                 dias = 0
+ 
+-        qs = Movimentacao.objects.filter(tipo="SAIDA", origem="VENDA")
++        # Pedidos cancelados saem do faturamento (o estoque não volta
++        # sozinho: a devolução física exige uma entrada explícita).
++        qs = Movimentacao.objects.filter(tipo="SAIDA", origem="VENDA").exclude(
++            status_pedido="CANCELADO"
++        )
+         if parceiro:
+             qs = qs.filter(parceiro=parceiro)
+         if produto:
+@@ -175,13 +178,15 @@ class DashboardView(LoginRequiredMixin, TemplateView):
+                 data_movimentacao__gte=timezone.now() - timedelta(days=dias)
+             )
+ 
++        # Preço e custo vêm do que foi CONGELADO na venda; o SKU só é usado
++        # como fallback para registros antigos sem snapshot.
+         qs = qs.annotate(
+             valor_venda=ExpressionWrapper(
+                 Coalesce(F("preco_unitario"), F("sku__preco_venda"), Value(0)) * F("quantidade"),
+                 output_field=DecimalField(max_digits=16, decimal_places=2),
+             ),
+             custo_venda=ExpressionWrapper(
+-                Coalesce(F("sku__preco_custo"), Value(0)) * F("quantidade"),
++                Coalesce(F("custo_unitario"), F("sku__preco_custo"), Value(0)) * F("quantidade"),
+                 output_field=DecimalField(max_digits=16, decimal_places=2),
+             ),
+         )
+@@ -189,57 +194,30 @@ class DashboardView(LoginRequiredMixin, TemplateView):
+             faturamento=Sum("valor_venda"),
+             custo=Sum("custo_venda"),
+         )
++        # Mesma base (filtros + período), restrita aos itens faturados.
++        agregado_fat = qs.filter(status_pedido="FATURADO").aggregate(
++            faturamento=Sum("valor_venda"),
++            custo=Sum("custo_venda"),
++        )
+ 
+         # Nº de PEDIDOS (tabela Pedido), não de movimentações: cada pedido
+-        # conta UMA vez, mesmo com vários SKUs. Saídas avulsas sem pedido não
+-        # contam (continuam valendo no faturamento). Orçamentos ficam de fora.
+-        pedidos_qs = Pedido.objects.exclude(origem="ORCAMENTO")
+-        if parceiro:
+-            # Pedido multi-cliente: conta pelo cliente principal OU por
+-            # qualquer cliente atribuído aos seus itens.
+-            pedidos_qs = pedidos_qs.filter(
+-                Q(parceiro=parceiro) | Q(itens__parceiro=parceiro)
+-            )
+-        if produto:
+-            pedidos_qs = pedidos_qs.filter(itens__sku__produto=produto)
+-        if sku:
+-            pedidos_qs = pedidos_qs.filter(itens__sku=sku)
+-        if dias:
+-            pedidos_qs = pedidos_qs.filter(
+-                criado_em__gte=timezone.now() - timedelta(days=dias)
+-            )
+-        num_pedidos = pedidos_qs.distinct().count()
+-        pedidos_faturados = pedidos_qs.filter(status_pedido__iexact="FATURADO").distinct()
+-        
+-        pedidos_faturados_soma = (
+-            Movimentacao.objects.filter(tipo="SAIDA", pedido__in=pedidos_faturados)
+-            .annotate(
+-                valor_venda=ExpressionWrapper(
+-                    Coalesce(F("preco_unitario"), F("sku__preco_venda"), Value(0)) * F("quantidade"),
+-                    output_field=DecimalField(max_digits=16, decimal_places=2),
+-                ),
+-                custo_venda=ExpressionWrapper(
+-                    Coalesce(F("sku__preco_custo"), Value(0)) * F("quantidade"),
+-                    output_field=DecimalField(max_digits=16, decimal_places=2),
+-                ),
+-            )
+-            .aggregate(
+-                faturamento=Sum("valor_venda"),
+-                custo=Sum("custo_venda"),
+-            )
++        # conta UMA vez, mesmo com vários SKUs. Usa a MESMA base de itens do
++        # faturamento (filtros, período por data_movimentacao, sem cancelados),
++        # então faturamento e contagem nunca divergem de período.
++        num_pedidos = (
++            qs.filter(pedido__isnull=False).values("pedido_id").distinct().count()
+         )
+-      
++
+         faturamento = agregado["faturamento"] or Decimal("0")
+         custo = agregado["custo"] or Decimal("0")
+         lucro = faturamento - custo
+-        
+-        # Ajuste para calcular o lucro real dos pedidos faturados
+-        faturamento_fat = pedidos_faturados_soma["faturamento"] or Decimal("0")
+-        custo_fat = pedidos_faturados_soma["custo"] or Decimal("0")
++
++        faturamento_fat = agregado_fat["faturamento"] or Decimal("0")
++        custo_fat = agregado_fat["custo"] or Decimal("0")
+         lucro_faturado = faturamento_fat - custo_fat
+-        
++
+         margem = (lucro * Decimal("100") / faturamento) if faturamento else Decimal("0")
+-    
++
+         return (
+             {
+                 "faturamento": faturamento,
+diff --git a/main/views/pages/estoque.py b/main/views/pages/estoque.py
+index d5f013f..85a89bb 100644
+--- a/main/views/pages/estoque.py
++++ b/main/views/pages/estoque.py
+@@ -46,6 +46,79 @@ def _calcular_saldos(deposito_id=None):
+         saldos[m.sku_id] += m.quantidade if m.eh_entrada else -m.quantidade
+     return saldos
+ 
++def _itens_formulario_saida(dados):
++    """Monta os itens (principal + linhas extras + blocos de clientes) a partir
++    do cleaned_data do MovimentacaoSaidaForm. Usado por saída e orçamento."""
++    # `is not None` (e não `or None`): preço 0,00 é uma bonificação válida e
++    # não pode cair no preço de tabela do SKU.
++    itens = [{"sku": dados["sku"], "quantidade": dados["quantidade"],
++              "preco_unitario": dados.get("preco_unitario"),
++              "parceiro": dados.get("parceiro")}]
++    indices_principais = sorted({
++        int(match.group(1))
++        for nome in dados
++        if (match := re.fullmatch(r"sku_(\d+)", nome))
++    })
++    for indice in indices_principais:
++        sku = dados.get(f"sku_{indice}")
++        quantidade = dados.get(f"quantidade_{indice}")
++        if sku and quantidade:
++            itens.append({
++                "sku": sku,
++                "quantidade": quantidade,
++                "preco_unitario": dados.get(f"preco_unitario_{indice}"),
++                "parceiro": dados.get("parceiro"),
++            })
++
++    if dados.get("tem_clientes_adicionais"):
++        indices_blocos = sorted({
++            int(match.group(1))
++            for nome in dados
++            if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
++        })
++        for indice_bloco in indices_blocos:
++            cliente = dados.get(f"cliente_ad_{indice_bloco}")
++            indices_itens = sorted({
++                int(match.group(1))
++                for nome in dados
++                if (match := re.fullmatch(rf"sku_{indice_bloco}_(\d+)", nome))
++            })
++            for indice_item in indices_itens:
++                sufixo = f"_{indice_bloco}_{indice_item}"
++                sku = dados.get(f"sku{sufixo}")
++                quantidade = dados.get(f"quantidade{sufixo}")
++                if sku and quantidade:
++                    itens.append({
++                        "sku": sku,
++                        "quantidade": quantidade,
++                        "preco_unitario": dados.get(f"preco_unitario{sufixo}"),
++                        "parceiro": cliente,
++                    })
++    return itens
++
++
++def _validar_saldo_apos_exclusao(ids):
++    """Impede que excluir movimentações deixe algum SKU/depósito negativo
++    (ex.: apagar uma entrada que já foi consumida por vendas)."""
++    from main.views.services.calcular_saldo_service import CalcularSaldoService
++
++    afetados = (
++        Movimentacao.objects.filter(id__in=ids)
++        .exclude(tipo="ORCAMENTO")
++        .select_related("sku", "deposito")
++    )
++    for chave in {(m.sku, m.deposito) for m in afetados}:
++        sku, deposito = chave
++        saldo = CalcularSaldoService.executar(
++            sku=sku, deposito=deposito, excluindo_ids=ids
++        )
++        if saldo < 0:
++            raise EstoqueError(
++                f"Exclusão bloqueada: o saldo de {sku} em {deposito} ficaria "
++                f"{saldo}. Registre um ajuste em vez de excluir."
++            )
++
++
+ def _rotulo_sku(sku):
+     """Usa o rótulo canônico do SKU, incluindo medida e cor quando definidos."""
+     return str(sku)
+@@ -282,52 +355,7 @@ class RegistrarSaidaView(BaseRegistrarMovimentacaoView):
+         return context
+ 
+     def processar(self, dados):
+-        itens = [{"sku": dados["sku"], "quantidade": dados["quantidade"],
+-                  "preco_unitario": dados.get("preco_unitario") or None,
+-                  "parceiro": dados.get("parceiro")}]
+-        indices_principais = sorted({
+-            int(match.group(1))
+-            for nome in dados
+-            if (match := re.fullmatch(r"sku_(\d+)", nome))
+-        })
+-        for indice in indices_principais:
+-            sku = dados.get(f"sku_{indice}")
+-            quantidade = dados.get(f"quantidade_{indice}")
+-            if sku and quantidade:
+-                itens.append({
+-                    "sku": sku,
+-                    "quantidade": quantidade,
+-                    "preco_unitario": dados.get(f"preco_unitario_{indice}"),
+-                    "parceiro": dados.get("parceiro"),
+-                })
+-
+-        if dados.get("tem_clientes_adicionais"):
+-            indices_blocos = sorted({
+-                int(match.group(1))
+-                for nome in dados
+-                if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
+-            })
+-            for indice_bloco in indices_blocos:
+-                cliente = dados.get(f"cliente_ad_{indice_bloco}")
+-                indices_itens = sorted({
+-                    int(match.group(1))
+-                    for nome in dados
+-                    if (match := re.fullmatch(
+-                        rf"sku_{indice_bloco}_(\d+)", nome
+-                    ))
+-                })
+-                for indice_item in indices_itens:
+-                    sufixo = f"_{indice_bloco}_{indice_item}"
+-                    sku = dados.get(f"sku{sufixo}")
+-                    quantidade = dados.get(f"quantidade{sufixo}")
+-                    if sku and quantidade:
+-                        itens.append({
+-                            "sku": sku,
+-                            "quantidade": quantidade,
+-                            "preco_unitario": dados.get(f"preco_unitario{sufixo}"),
+-                            "parceiro": cliente,
+-                        })
+-
++        itens = _itens_formulario_saida(dados)
+         RegistrarSaidaService.executar_varios(
+             itens=itens, deposito=dados["deposito"], origem=dados["origem"],
+             usuario=self.request.user if self.request.user.is_authenticated else None,
+@@ -418,10 +446,9 @@ class RegistrarProducaoView(BaseRegistrarMovimentacaoView):
+ class MovimentacaoDeleteView(LoginRequiredMixin, DeleteView):
+     """Exclui uma movimentação (com página de confirmação).
+ 
+-    No caso de uma produção, a entrada fica vinculada à saída
+-    (movimentacao_origem); excluímos o PAR junto para o saldo continuar
+-    consistente. Em qualquer outro caso, apenas a movimentação escolhida é
+-    removida — o saldo é sempre recalculado a partir do histórico restante.
++    Remove só a movimentação escolhida (num pedido, só aquele item). Exceção:
++    produção é um par vinculado (movimentacao_origem) e sai junto. A exclusão
++    é bloqueada se deixar algum SKU/depósito com saldo negativo.
+     """
+ 
+     model = Movimentacao
+@@ -439,53 +466,53 @@ class MovimentacaoDeleteView(LoginRequiredMixin, DeleteView):
+         return reverse_lazy("movimentacoes")
+ 
+     def form_valid(self, form):
+-        with transaction.atomic():
+-            alvo = self.get_object()
+-            pedido = alvo.pedido if alvo.pedido_id else None
+-            ids = {alvo.pk}
+-            if alvo.movimentacao_origem_id:
+-                ids.add(alvo.movimentacao_origem_id)
+-            # Estornos/vinculados apontam para esta movimentação
+-            ids.update(alvo.estornos.values_list("id", flat=True))
+-            if alvo.pedido_id:
+-                ids.update(alvo.pedido.itens.values_list("id", flat=True))
+-            # Desfaz o vínculo (movimentacao_origem) antes de apagar, pois o
+-            # campo é on_delete=PROTECT — evita ProtectedError ao excluir o par.
+-            Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
+-            Movimentacao.objects.filter(id__in=ids).delete()
+-            if pedido:
+-                pedido.delete()
++        alvo = self.get_object()
++        # Remove só o item escolhido. Exceção: produção é um par (saída da
++        # matéria-prima + entrada do produto) e sai sempre junto.
++        ids = {alvo.pk}
++        if alvo.movimentacao_origem_id:
++            ids.add(alvo.movimentacao_origem_id)
++        ids.update(alvo.estornos.values_list("id", flat=True))
++        pedido = alvo.pedido if alvo.pedido_id else None
++        try:
++            with transaction.atomic():
++                _validar_saldo_apos_exclusao(ids)
++                Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
++                Movimentacao.objects.filter(id__in=ids).delete()
++                # Pedido que ficou sem itens deixa de existir.
++                if pedido and not pedido.itens.exists():
++                    pedido.delete()
++        except EstoqueError as erro:
++            messages.error(self.request, str(erro))
++            return redirect(self.get_success_url())
+         messages.success(self.request, "Movimentação excluída com sucesso.")
+         return redirect(self.get_success_url())
+ 
+ 
+ class RegistrarOrcamentoView(LoginRequiredMixin, View):
+-    """Cria orçamento sem baixar estoque; a efetivação valida o saldo."""
++    """Cria orçamento sem baixar estoque; a efetivação valida o saldo.
+ 
+-    template_name = "main/registrar_movimentacao.html"
++    Usa o mesmo formulário/tela da saída (vários itens e vários clientes).
++    """
+ 
+-    def get(self, request):
+-        from main.forms import MovimentacaoSaidaForm
++    template_name = "main/saida_movimentacao.html"
+ 
++    def get(self, request):
+         return self._render(request, MovimentacaoSaidaForm())
+ 
+     def post(self, request):
+-        from main.forms import MovimentacaoSaidaForm
+         from main.views.services.registrar_orcamento_service import RegistrarOrcamentoService
+ 
+         dados_post = request.POST.copy()
+-        dados_post["origem"] = "ORCAMENTO"
++        # O campo origem fica oculto no modo orçamento; o service fixa ORCAMENTO.
++        dados_post["origem"] = "VENDA"
+         form = MovimentacaoSaidaForm(dados_post)
+         if not form.is_valid():
+             return self._render(request, form)
+         dados = form.cleaned_data
+         try:
+             RegistrarOrcamentoService.executar_varios(
+-                itens=[{
+-                    "sku": dados["sku"],
+-                    "quantidade": dados["quantidade"],
+-                    "preco_unitario": dados.get("preco_unitario"),
+-                }],
++                itens=_itens_formulario_saida(dados),
+                 deposito=dados["deposito"],
+                 usuario=request.user,
+                 parceiro=dados.get("parceiro"),
+@@ -504,6 +531,19 @@ class RegistrarOrcamentoView(LoginRequiredMixin, View):
+         return render(request, self.template_name, {
+             "form": form,
+             "titulo": "Novo orçamento",
++            "eh_orcamento": True,
++            "skus_opcoes": [
++                {"pk": sku.pk, "rotulo": _rotulo_sku(sku)}
++                for sku in SKU.objects.select_related("produto").order_by(
++                    "produto__nome", "codigo"
++                )
++            ],
++            "clientes_opcoes": [
++                {"pk": cliente.pk, "rotulo": str(cliente)}
++                for cliente in Parceiro.objects.filter(
++                    tipo__in=("CLIENTE", "AMBOS")
++                ).order_by("razao_social")
++            ],
+         })
+ 
+ 
+@@ -567,7 +607,11 @@ class PedidoDeleteView(LoginRequiredMixin, View):
+         from main.views.services.excluir_pedido_service import ExcluirPedidoService
+ 
+         pedido = get_object_or_404(Pedido, pk=pk)
+-        ExcluirPedidoService.executar(pedido)
++        try:
++            ExcluirPedidoService.executar(pedido)
++        except EstoqueError as erro:
++            messages.error(request, str(erro))
++            return redirect("pedidos")
+         messages.success(request, "Pedido excluído com sucesso.")
+         return redirect("pedidos")
+ 
+@@ -615,9 +659,11 @@ class PedidoUpdateView(LoginRequiredMixin, View):
+         if deposito is None:
+             messages.error(request, "Selecione um depósito válido.")
+             return self._render(request, pedido)
+-        dados_post = request.POST.copy()
+-        dados_post["origem"] = "ORCAMENTO"
+-        itens = _itens_pedido_post(dados_post, pedido=pedido)
++        try:
++            itens = _itens_pedido_post(request.POST, pedido=pedido)
++        except EstoqueError as erro:
++            messages.error(request, str(erro))
++            return self._render(request, pedido)
+         if not itens:
+             messages.error(request, "O pedido deve ter pelo menos um item válido.")
+             return self._render(request, pedido)
+@@ -703,37 +749,64 @@ class DesvincularClienteEntradaView(LoginRequiredMixin, View):
+ 
+ 
+ def _itens_pedido_post(dados, pedido=None):
+-    """Extrai linhas tradicionais ou dinamicamente numeradas do POST."""
++    """Extrai os itens do POST da edição de pedido.
++
++    Lê a linha tradicional (`sku`), as linhas numeradas do cliente principal
++    (`sku_N`) e, se "Tem clientes adicionais" estiver marcado, os blocos de
++    clientes adicionais (`cliente_ad_B` + `sku_B_N`). Cada item carrega o seu
++    cliente; sem isso a edição apagava os itens dos clientes adicionais.
++    """
+     import re
+ 
+-    itens = []
+     campos = set(dados.keys())
++    linhas = []  # (sufixo, parceiro)
+     if "sku" in campos:
+-        indices = [None]
+-        indices += sorted(
+-            int(match.group(1)) for nome in campos
+-            if (match := re.fullmatch(r"sku_(\d+)", nome))
+-        )
+-    else:
+-        indices = sorted(
++        linhas.append(("", None))
++    indices_principais = sorted(
++        int(match.group(1)) for nome in campos
++        if (match := re.fullmatch(r"sku_(\d+)", nome))
++    )
++    linhas += [(f"_{indice}", None) for indice in indices_principais]
++
++    if dados.get("tem_clientes_adicionais") in ("on", "true", "True", "1"):
++        blocos = sorted(
+             int(match.group(1)) for nome in campos
+-            if (match := re.fullmatch(r"sku_(\d+)", nome))
++            if (match := re.fullmatch(r"cliente_ad_(\d+)", nome))
+         )
++        for bloco in blocos:
++            cliente_id = dados.get(f"cliente_ad_{bloco}")
++            cliente = Parceiro.objects.filter(
++                pk=cliente_id, tipo__in=("CLIENTE", "AMBOS")
++            ).first() if cliente_id and str(cliente_id).isdigit() else None
++            indices = sorted(
++                int(match.group(1)) for nome in campos
++                if (match := re.fullmatch(rf"sku_{bloco}_(\d+)", nome))
++            )
++            tem_item = any(
++                dados.get(f"sku_{bloco}_{i}") or dados.get(f"quantidade_{bloco}_{i}")
++                for i in indices
++            )
++            if tem_item and cliente is None:
++                raise EstoqueError(f"Escolha o cliente do bloco adicional {bloco}.")
++            linhas += [(f"_{bloco}_{i}", cliente) for i in indices]
+ 
+-    for indice in indices:
+-        sufixo = "" if indice is None else f"_{indice}"
++    itens = []
++    for sufixo, parceiro in linhas:
+         sku_id = dados.get(f"sku{sufixo}")
+         quantidade_raw = dados.get(f"quantidade{sufixo}")
+         if not sku_id and not quantidade_raw:
+             continue
+-        sku = SKU.objects.filter(pk=sku_id).first()
++        sku = SKU.objects.filter(pk=sku_id).first() if str(sku_id).isdigit() else None
+         if sku is None or not quantidade_raw:
+             raise EstoqueError("Informe um SKU e a quantidade para cada item.")
+         try:
+             quantidade = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01")).clean(quantidade_raw)
+             preco_raw = dados.get(f"preco_unitario{sufixo}")
+-            preco = forms.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False).clean(preco_raw) if preco_raw else None
++            preco = forms.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False).clean(preco_raw) if preco_raw not in (None, "") else None
+         except ValidationError as erro:
+             raise EstoqueError("Quantidade ou preço inválido.") from erro
+-        itens.append({"sku": sku, "quantidade": quantidade, "preco_unitario": preco})
+-    return itens
+\ No newline at end of file
++        itens.append({
++            "sku": sku, "quantidade": quantidade, "preco_unitario": preco,
++            "parceiro": parceiro,
++        })
++    return itens
+diff --git a/main/views/serializers/registrar_entrada_serializer.py b/main/views/serializers/registrar_entrada_serializer.py
+index f24b667..c235491 100644
+--- a/main/views/serializers/registrar_entrada_serializer.py
++++ b/main/views/serializers/registrar_entrada_serializer.py
+@@ -3,14 +3,14 @@ from rest_framework import serializers
+ from main.models.sku import SKU
+ from main.models.deposito import Deposito
+ from main.models.parceiro import Parceiro
+-from main.models.movimentacao import ORIGEM_MOVIMENTACAO_CHOICES
++from main.models.movimentacao import ORIGEM_ENTRADA_CHOICES
+ 
+ 
+ class RegistrarEntradaSerializer(serializers.Serializer):
+     sku = serializers.PrimaryKeyRelatedField(queryset=SKU.objects.all())
+     deposito = serializers.PrimaryKeyRelatedField(queryset=Deposito.objects.all())
+     quantidade = serializers.DecimalField(max_digits=12, decimal_places=2)
+-    origem = serializers.ChoiceField(choices=ORIGEM_MOVIMENTACAO_CHOICES)
++    origem = serializers.ChoiceField(choices=ORIGEM_ENTRADA_CHOICES)
+     parceiro = serializers.PrimaryKeyRelatedField(queryset=Parceiro.objects.all(), required=False, allow_null=True)
+     documento = serializers.CharField(required=False, allow_blank=True, default="")
+     observacao = serializers.CharField(required=False, allow_blank=True, default="")
+diff --git a/main/views/serializers/registrar_saida_serializer.py b/main/views/serializers/registrar_saida_serializer.py
+index cbf9a19..a65bd72 100644
+--- a/main/views/serializers/registrar_saida_serializer.py
++++ b/main/views/serializers/registrar_saida_serializer.py
+@@ -1,16 +1,18 @@
++from decimal import Decimal
++
+ from rest_framework import serializers
+ 
+ from main.models.sku import SKU
+ from main.models.deposito import Deposito
+ from main.models.parceiro import Parceiro
+-from main.models.movimentacao import ORIGEM_MOVIMENTACAO_CHOICES, FORMA_PAGAMENTO_CHOICES
++from main.models.movimentacao import ORIGEM_SAIDA_CHOICES, FORMA_PAGAMENTO_CHOICES
+ 
+ 
+ class RegistrarSaidaSerializer(serializers.Serializer):
+     sku = serializers.PrimaryKeyRelatedField(queryset=SKU.objects.all(), required=False)
+     deposito = serializers.PrimaryKeyRelatedField(queryset=Deposito.objects.all())
+     quantidade = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+-    origem = serializers.ChoiceField(choices=ORIGEM_MOVIMENTACAO_CHOICES)
++    origem = serializers.ChoiceField(choices=ORIGEM_SAIDA_CHOICES)
+     parceiro = serializers.PrimaryKeyRelatedField(queryset=Parceiro.objects.all(), required=False, allow_null=True)
+     documento = serializers.CharField(required=False, allow_blank=True, default="")
+     observacao = serializers.CharField(required=False, allow_blank=True, default="")
+@@ -35,7 +37,10 @@ class RegistrarSaidaSerializer(serializers.Serializer):
+ 
+ class RegistrarSaidaItemSerializer(serializers.Serializer):
+     sku = serializers.PrimaryKeyRelatedField(queryset=SKU.objects.all())
+-    quantidade = serializers.DecimalField(max_digits=12, decimal_places=2)
++    quantidade = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
++    parceiro = serializers.PrimaryKeyRelatedField(
++        queryset=Parceiro.objects.all(), required=False, allow_null=True,
++    )
+     preco_unitario = serializers.DecimalField(
+         max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=0,
+     )
+diff --git a/main/views/services/calcular_saldo_service.py b/main/views/services/calcular_saldo_service.py
+index b1ff998..b85e6b2 100644
+--- a/main/views/services/calcular_saldo_service.py
++++ b/main/views/services/calcular_saldo_service.py
+@@ -10,8 +10,10 @@ class CalcularSaldoService:
+     """Calcula o saldo atual de um SKU, opcionalmente filtrado por depósito."""
+ 
+     @staticmethod
+-    def executar(*, sku, deposito=None):
++    def executar(*, sku, deposito=None, excluindo_ids=None):
+         qs = Movimentacao.objects.filter(sku=sku)
++        if excluindo_ids:
++            qs = qs.exclude(id__in=excluindo_ids)
+         if deposito is not None:
+             qs = qs.filter(deposito=deposito)
+ 
+diff --git a/main/views/services/calcular_saldos_clientes_service.py b/main/views/services/calcular_saldos_clientes_service.py
+index 199682e..af24b41 100644
+--- a/main/views/services/calcular_saldos_clientes_service.py
++++ b/main/views/services/calcular_saldos_clientes_service.py
+@@ -1,6 +1,8 @@
+ from collections import defaultdict
+ from decimal import Decimal
+ 
++from django.db.models import Q
++
+ from main.models import AjusteSaldoCliente, Movimentacao
+ 
+ 
+@@ -30,23 +32,33 @@ class CalcularSaldosClientesService:
+             grupos[chave]["saldo"] += entrada.quantidade
+             grupos[chave]["entradas"].append(entrada)
+ 
+-        reservas = Movimentacao.objects.filter(
++        # Toda venda ao cliente abate o saldo destinado a ele (decisão de
++        # negócio), a partir da PRIMEIRA produção destinada daquele SKU ao
++        # cliente: vendas anteriores saíram do estoque geral, quando ainda não
++        # havia nada destinado, e não podem consumir produção futura.
++        # Pedidos cancelados não entregam nada, então não abatem.
++        vendas = Movimentacao.objects.filter(
+             tipo="SAIDA",
+             origem="VENDA",
+-            pedido__reservado=True,
+             parceiro__tipo__in=("CLIENTE", "AMBOS"),
+-        ).values_list("parceiro_id", "sku_id", "quantidade")
++        ).exclude(status_pedido="CANCELADO").values_list(
++            "parceiro_id", "sku_id", "quantidade", "data_movimentacao"
++        )
+         if deposito_id:
+-            reservas = reservas.filter(deposito_id=deposito_id)
++            vendas = vendas.filter(deposito_id=deposito_id)
+ 
+-        for parceiro_id, sku_id, quantidade in reservas:
++        for parceiro_id, sku_id, quantidade, data in vendas:
+             item = grupos.get((parceiro_id, sku_id))
+-            if item:
++            if item and data >= item["entradas"][0].data_movimentacao:
+                 item["saldo"] -= quantidade
+ 
+         ajustes = AjusteSaldoCliente.objects.select_related("parceiro", "sku", "sku__produto")
+         if deposito_id:
+-            ajustes = ajustes.filter(deposito_id=deposito_id)
++            # Ajuste sem depósito é global: vale em qualquer visão. Antes ele
++            # sumia ao filtrar por depósito e o mesmo saldo mostrava 2 valores.
++            ajustes = ajustes.filter(
++                Q(deposito_id=deposito_id) | Q(deposito__isnull=True)
++            )
+         for ajuste in ajustes:
+             item = grupos.get((ajuste.parceiro_id, ajuste.sku_id))
+             if item:
+diff --git a/main/views/services/editar_pedido_service.py b/main/views/services/editar_pedido_service.py
+index 6588fec..9a6dccf 100644
+--- a/main/views/services/editar_pedido_service.py
++++ b/main/views/services/editar_pedido_service.py
+@@ -20,6 +20,7 @@ from django.db import transaction
+ from main.models.movimentacao import Movimentacao
+ from main.views.services.calcular_saldo_service import CalcularSaldoService
+ from main.views.services.estoque_error import EstoqueError
++from main.views.services.registrar_saida_service import precos_congelados
+ 
+ 
+ class EditarPedidoService:
+@@ -36,9 +37,22 @@ class EditarPedidoService:
+ 
+         # Quantidade que o pedido atual já reservava (por SKU/depósito).
+         atuais = defaultdict(Decimal)
+-        for item in pedido.itens.select_related("sku").all():
++        itens_atuais = list(pedido.itens.select_related("sku").all())
++        for item in itens_atuais:
+             atuais[(item.sku_id, item.deposito_id)] += item.quantidade
+ 
++        # A edição NÃO muda a competência da venda: os itens recriados herdam a
++        # data original (senão a receita "migra" para o período da edição) e o
++        # custo congelado na venda original.
++        data_original = min(
++            (item.data_movimentacao for item in itens_atuais),
++            default=pedido.criado_em,
++        )
++        custo_original = {
++            item.sku_id: item.custo_unitario
++            for item in itens_atuais if item.custo_unitario is not None
++        }
++
+         skus = {}
+         novos = defaultdict(Decimal)
+         for item in itens:
+@@ -86,7 +100,19 @@ class EditarPedidoService:
+             Movimentacao.objects.filter(id__in=ids).delete()
+ 
+         tipo = "ORCAMENTO" if eh_orcamento else "SAIDA"
+-        return [
++
++        def precos(item):
++            if eh_orcamento:
++                return {"preco_unitario": item.get("preco_unitario")}
++            valores = precos_congelados(
++                sku=item["sku"], origem=pedido.origem,
++                preco_unitario=item.get("preco_unitario"),
++            )
++            if item["sku"].pk in custo_original:
++                valores["custo_unitario"] = custo_original[item["sku"].pk]
++            return valores
++
++        novos_itens = [
+             Movimentacao.objects.create(
+                 sku=item["sku"], deposito=deposito, pedido=pedido,
+                 tipo=tipo, origem=pedido.origem,
+@@ -96,10 +122,17 @@ class EditarPedidoService:
+                 parceiro=item.get("parceiro") or pedido.parceiro,
+                 documento=pedido.documento,
+                 observacao=pedido.observacao,
+-                preco_unitario=item.get("preco_unitario"),
+                 status_pedido=pedido.status_pedido,
+                 forma_pagamento=pedido.forma_pagamento,
+                 prazo_pagamento=pedido.prazo_pagamento,
++                **precos(item),
+             )
+             for item in itens
+         ]
++        # data_movimentacao é auto_now_add: ajusta via update() após o create.
++        Movimentacao.objects.filter(
++            pk__in=[item.pk for item in novos_itens]
++        ).update(data_movimentacao=data_original)
++        for item in novos_itens:
++            item.data_movimentacao = data_original
++        return novos_itens
+diff --git a/main/views/services/excluir_pedido_service.py b/main/views/services/excluir_pedido_service.py
+index c34b81b..27228f5 100644
+--- a/main/views/services/excluir_pedido_service.py
++++ b/main/views/services/excluir_pedido_service.py
+@@ -12,6 +12,8 @@ Rode os testes com:
+ from django.db import transaction
+ 
+ from main.models.movimentacao import Movimentacao
++from main.views.services.calcular_saldo_service import CalcularSaldoService
++from main.views.services.estoque_error import EstoqueError
+ 
+ 
+ class ExcluirPedidoService:
+@@ -28,6 +30,22 @@ class ExcluirPedidoService:
+                 movimentacao_origem_id__in=ids
+             ).values_list("id", flat=True)
+             ids.update(vinculados)
++            # Excluir um pedido de venda só devolve estoque, mas pedidos com
++            # pares de produção vinculados podem retirar estoque já consumido.
++            afetados = (
++                Movimentacao.objects.filter(id__in=ids)
++                .exclude(tipo="ORCAMENTO")
++                .select_related("sku", "deposito")
++            )
++            for sku, deposito in {(m.sku, m.deposito) for m in afetados}:
++                saldo = CalcularSaldoService.executar(
++                    sku=sku, deposito=deposito, excluindo_ids=ids
++                )
++                if saldo < 0:
++                    raise EstoqueError(
++                        f"Exclusão bloqueada: o saldo de {sku} em {deposito} "
++                        f"ficaria {saldo}."
++                    )
+             Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
+             Movimentacao.objects.filter(id__in=ids).delete()
+ 
+diff --git a/main/views/services/pedido_pdf_service.py b/main/views/services/pedido_pdf_service.py
+index b686f84..4dd45cc 100644
+--- a/main/views/services/pedido_pdf_service.py
++++ b/main/views/services/pedido_pdf_service.py
+@@ -12,9 +12,9 @@ Rode os testes com:
+     python manage.py test main.test_pedido_pdf
+ """
+ 
+-from datetime import datetime
+ from decimal import Decimal
+ from io import BytesIO
++from django.utils import timezone
+ 
+ from reportlab.lib import colors
+ from reportlab.lib.enums import TA_RIGHT
+@@ -143,7 +143,7 @@ def _cabecalho(titulo, subtitulo):
+     return [
+         Paragraph("RK Embalagens — Gestão de estoque", _estilos()["marca"]),
+         Paragraph(
+-            f"Emitido: {datetime.now():%d/%m/%Y %H:%M}",
++            f"Emitido: {timezone.localtime():%d/%m/%Y %H:%M}",
+             _estilos()["subtitulo"],
+         ),
+         Spacer(1, 2 * mm),
+@@ -175,7 +175,7 @@ def _datos_pedido(movimentacao, estilos=None):
+         ),
+         _fila_rotulo_valor(
+             "Data da movimentação",
+-            f"{movimentacao.data_movimentacao:%d/%m/%Y %H:%M}",
++            f"{timezone.localtime(movimentacao.data_movimentacao):%d/%m/%Y %H:%M}",
+             estilos,
+         ),
+     ]
+@@ -267,7 +267,7 @@ def _pie_pagina(canvas, doc):
+     canvas.drawCentredString(
+         A4[0] / 2,
+         9 * mm,
+-        f"RK Embalagens · Página {doc.page} · Emitido {datetime.now():%d/%m/%Y %H:%M}",
++        f"RK Embalagens · Página {doc.page} · Emitido {timezone.localtime():%d/%m/%Y %H:%M}",
+     )
+     canvas.restoreState()
+ 
+@@ -435,7 +435,7 @@ def _conteudo_via(
+             Paragraph("SEM VALOR FISCAL — SUJEITO A APROVAÇÃO", s["celula_bold"])
+         )
+     conteudo.append(
+-        Paragraph(f"Emitido: {datetime.now():%d/%m/%Y %H:%M}", s["subtitulo"])
++        Paragraph(f"Emitido: {timezone.localtime():%d/%m/%Y %H:%M}", s["subtitulo"])
+     )
+     conteudo.append(Spacer(1, 1 * mm))
+     conteudo.append(dupla)
+@@ -604,7 +604,7 @@ def gerar_pdf_relatorio_pedidos(movimentacoes, filtros=None, usuario=None):
+         total_valor += total_linha
+         filas.append(
+             [
+-                Paragraph(f"{m.data_movimentacao:%d/%m/%Y %H:%M}", s["celula"]),
++                Paragraph(f"{timezone.localtime(m.data_movimentacao):%d/%m/%Y %H:%M}", s["celula"]),
+                 Paragraph(f"#{m.pk}", s["celula"]),
+                 Paragraph(m.parceiro.razao_social if m.parceiro else "—", s["celula"]),
+                 Paragraph(_descricao_sku(m.sku), s["celula"]),
+diff --git a/main/views/services/registrar_entrada_service.py b/main/views/services/registrar_entrada_service.py
+index 2984f21..010c66f 100644
+--- a/main/views/services/registrar_entrada_service.py
++++ b/main/views/services/registrar_entrada_service.py
+@@ -1,6 +1,6 @@
+ from django.db import transaction
+ 
+-from main.models.movimentacao import Movimentacao
++from main.models.movimentacao import ORIGENS_ENTRADA, Movimentacao
+ from main.views.services.estoque_error import EstoqueError
+ 
+ 
+@@ -11,6 +11,11 @@ class RegistrarEntradaService:
+     @transaction.atomic
+     def executar(*, sku, deposito, quantidade, origem, usuario=None,
+                  parceiro=None, documento="", observacao=""):
++        if origem not in ORIGENS_ENTRADA:
++            raise EstoqueError(
++                f'Origem "{origem}" não é válida para uma entrada de estoque. '
++                "Produção é registrada pela tela de produção."
++            )
+         if quantidade <= 0:
+             raise EstoqueError("A quantidade deve ser maior que zero.")
+ 
+diff --git a/main/views/services/registrar_saida_service.py b/main/views/services/registrar_saida_service.py
+index d836c20..bcc4227 100644
+--- a/main/views/services/registrar_saida_service.py
++++ b/main/views/services/registrar_saida_service.py
+@@ -1,11 +1,30 @@
+ from django.db import transaction
+ 
+-from main.models.movimentacao import Movimentacao
++from main.models.movimentacao import ORIGENS_SAIDA, Movimentacao
+ from main.models.pedido import Pedido
+ from main.views.services.calcular_saldo_service import CalcularSaldoService
+ from main.views.services.estoque_error import EstoqueError
+ 
+ 
++def validar_origem_saida(origem):
++    if origem not in ORIGENS_SAIDA:
++        raise EstoqueError(
++            f'Origem "{origem}" não é válida para uma saída de estoque.'
++        )
++
++
++def precos_congelados(*, sku, origem, preco_unitario):
++    """Preço e custo gravados na movimentação no momento da saída.
++
++    Vendas sem preço negociado gravam o preço de tabela vigente; o custo é
++    sempre o do SKU no momento da saída. Assim, reajustes futuros do SKU não
++    reescrevem faturamento/lucro de vendas passadas.
++    """
++    if origem == "VENDA" and preco_unitario is None:
++        preco_unitario = sku.preco_venda
++    return {"preco_unitario": preco_unitario, "custo_unitario": sku.preco_custo}
++
++
+ class RegistrarSaidaService:
+     """Regra de negócio para registrar uma saída de estoque, validando saldo."""
+ 
+@@ -14,6 +33,7 @@ class RegistrarSaidaService:
+     def executar(*, sku, deposito, quantidade, origem, usuario=None,
+                  parceiro=None, documento="", observacao="",
+                  preco_unitario=None, forma_pagamento=None, prazo_pagamento=""):
++        validar_origem_saida(origem)
+         if quantidade <= 0:
+             raise EstoqueError("A quantidade deve ser maior que zero.")
+ 
+@@ -36,10 +56,10 @@ class RegistrarSaidaService:
+             parceiro=parceiro,
+             documento=documento,
+             observacao=observacao,
+-            preco_unitario=preco_unitario,
+             status_pedido=status_inicial,
+             forma_pagamento=forma_pagamento or None,
+             prazo_pagamento=prazo_pagamento or "",
++            **precos_congelados(sku=sku, origem=origem, preco_unitario=preco_unitario),
+         )
+ 
+     @staticmethod
+@@ -48,28 +68,28 @@ class RegistrarSaidaService:
+                         parceiro=None, documento="", observacao="",
+                         forma_pagamento=None, prazo_pagamento="", reservado=False):
+         """Registra uma saída contendo vários SKUs como um único pedido."""
++        validar_origem_saida(origem)
+         if not itens:
+             raise EstoqueError("Informe pelo menos um item para a saída.")
+ 
++        skus = {}
+         quantidades = {}
+         for item in itens:
+             sku = item["sku"]
+             quantidade = item["quantidade"]
+-            if quantidade <= 0:
++            if quantidade is None or quantidade <= 0:
+                 raise EstoqueError("A quantidade deve ser maior que zero.")
++            skus[sku.pk] = sku
+             quantidades[sku.pk] = quantidades.get(sku.pk, 0) + quantidade
+ 
+-        for item in itens:
+-            sku = item["sku"]
+-            if sku.pk not in quantidades:
+-                continue
++        for sku_id, quantidade in quantidades.items():
++            sku = skus[sku_id]
+             saldo_atual = CalcularSaldoService.executar(sku=sku, deposito=deposito)
+-            if saldo_atual < quantidades[sku.pk]:
++            if saldo_atual < quantidade:
+                 raise EstoqueError(
+                     f"Saldo insuficiente para {sku}: disponível {saldo_atual}, "
+-                    f"solicitado {quantidades[sku.pk]}."
++                    f"solicitado {quantidade}."
+                 )
+-            quantidades.pop(sku.pk)
+ 
+         status_inicial = "PENDENTE" if origem == "VENDA" else None
+         pedido = Pedido.objects.create(
+@@ -85,10 +105,13 @@ class RegistrarSaidaService:
+                 origem=origem, quantidade=item["quantidade"], usuario=usuario,
+                 parceiro=item.get("parceiro") or parceiro,
+                 documento=documento, observacao=observacao,
+-                preco_unitario=item.get("preco_unitario"),
+                 status_pedido=status_inicial,
+                 forma_pagamento=forma_pagamento or None,
+                 prazo_pagamento=prazo_pagamento or "",
++                **precos_congelados(
++                    sku=item["sku"], origem=origem,
++                    preco_unitario=item.get("preco_unitario"),
++                ),
+             )
+             for item in itens
+         ]
+diff --git a/restApi/settings.py b/restApi/settings.py
+index 198d86c..bf9e7da 100644
+--- a/restApi/settings.py
++++ b/restApi/settings.py
+@@ -107,7 +107,7 @@ AUTH_PASSWORD_VALIDATORS = [
+ 
+ LANGUAGE_CODE = 'en-us'
+ 
+-TIME_ZONE = 'UTC'
++TIME_ZONE = 'America/Recife'
+ 
+ USE_I18N = True
+ 
+-- 
+2.43.0
+
+
+From 39923c3da0c502e039ff43056a5be4a4e473db7c Mon Sep 17 00:00:00 2001
+From: Dennis <dennis@local>
+Date: Tue, 24 Nov 2026 11:19:14 -0300
+Subject: [PATCH 2/2] =?UTF-8?q?Saldo=20por=20cliente=20volta=20=C3=A0=20re?=
+ =?UTF-8?q?gra=20do=20'reservar';=20migra=C3=A7=C3=A3o=20de=20reparo=20das?=
+ =?UTF-8?q?=20datas=20dos=20pedidos=20editados?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DcKFGWafovohYCpHQWKAGo
+---
+ CORRECOES_BALANCO.md                          | 17 +++++--
+ .../0014_reparar_data_pedidos_editados.py     | 49 +++++++++++++++++++
+ main/test_producao_cliente.py                 |  9 ++--
+ main/test_regressao_balanco.py                | 21 ++------
+ .../calcular_saldos_clientes_service.py       | 20 ++++----
+ 5 files changed, 80 insertions(+), 36 deletions(-)
+ create mode 100644 main/migrations/0014_reparar_data_pedidos_editados.py
+
+diff --git a/CORRECOES_BALANCO.md b/CORRECOES_BALANCO.md
+index e64f741..621c2b9 100644
+--- a/CORRECOES_BALANCO.md
++++ b/CORRECOES_BALANCO.md
+@@ -4,7 +4,7 @@
+ 
+ ```bash
+ cp db.sqlite3 db.sqlite3.bkp-$(date +%F)      # 1. backup
+-python manage.py migrate                       # 2. 0012 (custo_unitario) + 0013 (backfill)
++python manage.py migrate                       # 2. 0012 (custo_unitario) + 0013 (backfill) + 0014 (reparo de datas)
+ python manage.py auditar_dados                 # 3. relatório somente leitura
+ python manage.py test main                     # 4. suíte
+ ```
+@@ -14,6 +14,15 @@ custo no banco) e, nas vendas sem preço negociado, o preço de tabela **atual**
+ números de hoje não mudam, mas deixam de mudar quando o SKU for reajustado. Ela também
+ copia para `Pedido.status_pedido` o status dos itens quando todos concordam.
+ 
++A migração `0014` devolve a data original (`Pedido.criado_em`) aos itens dos pedidos
++editados antes da correção (em produção: 17 pedidos, R$ 26.495; o #42, R$ 740, volta de
++novembro para setembro). É idempotente e imprime cada pedido alterado.
++
++Vendas sem custo congelado (ex.: Chapa 600X600 sem `preco_custo`) usam o custo do SKU
++como fallback: basta o cliente cadastrar o custo no SKU para o lucro dessas vendas ser
++corrigido. Preços de itens (ex.: pedido #118 com R$ 0,00) podem ser corrigidos pela
++edição do pedido, que agora preserva a data e o custo originais.
++
+ ## O que mudou
+ 
+ | # | Problema | Correção |
+@@ -28,15 +37,15 @@ copia para `Pedido.status_pedido` o status dos itens quando todos concordam.
+ | 8 | Preço R$ 0,00 virava preço de tabela | `is not None` em vez de `or None` |
+ | 9 | `lucro_faturado` ignorava filtros; nº de pedidos usava outra data | Tudo sai da mesma base de itens (filtros + período + sem cancelados) |
+ | 10 | Saldo por cliente mudava com o filtro de depósito | Ajuste sem depósito é global e vale em qualquer visão |
+-| 11 | Venda sem "reservar" não abatia o saldo destinado | Toda venda abate, **a partir da 1ª produção destinada** daquele SKU ao cliente |
++| 11 | Saldo destinado ao cliente | Mantida a regra do "reservar" (só pedidos reservados abatem); cancelados deixam de abater |
+ | 12 | Orçamento gravava só o 1º item; API de orçamento inexistente; API listava itens de orçamento | Orçamento usa a tela de saída (multi-item/multi-cliente); `POST /api/movimentacoes/orcamento/` e `/{id}/efetivar/`; listagem exclui ORCAMENTO |
+ | 13 | `TIME_ZONE='UTC'`: vendas após 21h caíam no dia seguinte | `America/Recife`; PDFs usam `timezone.localtime` |
+ 
+ ## Testes
+ 
+-- `main/test_regressao_balanco.py` — 17 regressões, uma por cenário acima.
++- `main/test_regressao_balanco.py` — 16 regressões, uma por cenário acima.
+ - Testes existentes ajustados onde a regra de negócio mudou de propósito
+-  (preço congelado, toda venda abate saldo destinado, competência pela data do item).
++  (preço congelado, competência pela data do item).
+ - Pendente, fora do escopo de balanço: `test_pdf_unico_traz_os_dois_clientes`
+   (cabeçalho "Dados dos clientes" no PDF multi-cliente — layout, os totais estão certos).
+ 
+diff --git a/main/migrations/0014_reparar_data_pedidos_editados.py b/main/migrations/0014_reparar_data_pedidos_editados.py
+new file mode 100644
+index 0000000..1690f8a
+--- /dev/null
++++ b/main/migrations/0014_reparar_data_pedidos_editados.py
+@@ -0,0 +1,49 @@
++"""Reparo: devolve a data de competência dos pedidos editados antes da correção.
++
++O EditarPedidoService antigo apagava e recriava os itens, e o
++`data_movimentacao` (auto_now_add) virava a data da edição. A data original
++continua em `Pedido.criado_em`, então os itens desses pedidos voltam para ela.
++
++- Só toca pedidos reais (não orçamentos) cujos itens estão mais de 5 minutos
++  depois da criação do pedido (tolerância para o tempo de gravação).
++- Idempotente: depois de aplicada, nenhum pedido satisfaz mais a condição.
++- Imprime cada pedido alterado (data antiga -> nova) no log do migrate.
++- Não altera quantidade, preço, cliente nem estoque.
++"""
++from datetime import timedelta
++
++from django.db import migrations
++from django.db.models import Min
++
++TOLERANCIA = timedelta(minutes=5)
++
++
++def reparar(apps, schema_editor):
++    Pedido = apps.get_model("main", "Pedido")
++    Movimentacao = apps.get_model("main", "Movimentacao")
++
++    pedidos = (
++        Pedido.objects.exclude(origem="ORCAMENTO")
++        .annotate(primeira=Min("itens__data_movimentacao"))
++    )
++    for pedido in pedidos:
++        if pedido.primeira and pedido.primeira - pedido.criado_em > TOLERANCIA:
++            n = Movimentacao.objects.filter(pedido_id=pedido.pk).update(
++                data_movimentacao=pedido.criado_em
++            )
++            print(
++                f"\n    Pedido #{pedido.pk}: {n} item(ns) "
++                f"{pedido.primeira:%Y-%m-%d %H:%M} -> {pedido.criado_em:%Y-%m-%d %H:%M} (UTC)",
++                end="",
++            )
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("main", "0013_congelar_precos_e_sincronizar_status"),
++    ]
++
++    operations = [
++        migrations.RunPython(reparar, migrations.RunPython.noop),
++    ]
+diff --git a/main/test_producao_cliente.py b/main/test_producao_cliente.py
+index 7f860b6..f70c087 100644
+--- a/main/test_producao_cliente.py
++++ b/main/test_producao_cliente.py
+@@ -4,7 +4,7 @@ Testes da produção com cliente destino e do painel "Saldos por cliente".
+ A produção pode informar um cliente (parceiro); o cliente é gravado na ENTRADA
+ do produto acabado. Em /estoque/, o saldo por cliente de um SKU é:
+ 
+-    entradas de PRODUCAO destinadas − vendas ao cliente (exceto canceladas) + ajustes
++    entradas de PRODUCAO destinadas − saídas de pedidos explicitamente reservados (exceto cancelados) + ajustes
+ 
+ apenas para parceiros tipo CLIENTE/AMBOS. Itens de orçamento (delta 0) nunca
+ entram nessa conta.
+@@ -146,10 +146,9 @@ class ProducaoClienteTestCase(TestCase):
+         self._produzir("5", cliente=self.fornecedor)
+         self.assertEqual(self._painel(), [])
+ 
+-    def test_venda_comum_para_o_mesmo_cliente_abate_saldo_destinado(self):
++    def test_venda_comum_para_o_mesmo_cliente_nao_abate_saldo_destinado(self):
+         self._produzir("5", cliente=self.cliente)
+-        # Regra de negócio: TODA venda ao cliente abate o saldo destinado,
+-        # marcada como "reservar" ou não.
++        # A venda comum reduz o estoque geral, mas não toca o saldo destinado.
+         RegistrarSaidaService.executar(
+             sku=self.sku_pa,
+             deposito=self.deposito,
+@@ -160,7 +159,7 @@ class ProducaoClienteTestCase(TestCase):
+         )
+ 
+         item = self._saldo_no_painel(self._painel(), self.cliente, self.sku_pa)
+-        self.assertEqual(item["saldo"], Decimal("3"))
++        self.assertEqual(item["saldo"], Decimal("5"))
+         # O estoque geral foi abatido (2 caixas saíram).
+         self.assertEqual(
+             CalcularSaldoService.executar(sku=self.sku_pa, deposito=self.deposito),
+diff --git a/main/test_regressao_balanco.py b/main/test_regressao_balanco.py
+index 83fab41..6a0f647 100644
+--- a/main/test_regressao_balanco.py
++++ b/main/test_regressao_balanco.py
+@@ -178,21 +178,6 @@ class PrecoTestCase(BaseBalanco):
+         self.assertEqual(fin["lucro_faturado"], D("20"))
+ 
+ 
+-class SaldoClienteVendaAnteriorTestCase(BaseBalanco):
+-    def test_venda_anterior_a_producao_destinada_nao_abate(self):
+-        # Caso real (Pizzaria D'Italia): vendeu do estoque geral em setembro e
+-        # só em outubro passou a ter produção destinada.
+-        venda = self.venda([{"sku": self.sku, "quantidade": D("30")}])[0]
+-        Movimentacao.objects.filter(pk=venda.pk).update(
+-            data_movimentacao=timezone.now() - timedelta(days=20))
+-        RegistrarProducaoService.executar(
+-            materia_prima=self.mp, quantidade_materia_prima=D("10"),
+-            produto_acabado=self.sku, quantidade_produzida=D("50"),
+-            deposito=self.dep, parceiro=self.a)
+-        self.assertEqual(CalcularSaldosClientesService.saldo_atual(
+-            parceiro_id=self.a.pk, sku_id=self.sku.pk), D("50"))
+-
+-
+ class SaldoClienteTestCase(BaseBalanco):
+     def setUp(self):
+         super().setUp()
+@@ -210,8 +195,10 @@ class SaldoClienteTestCase(BaseBalanco):
+         self.assertEqual(self.destinado(), D("30"))
+         self.assertEqual(self.destinado(deposito_id=self.dep.pk), D("30"))
+ 
+-    def test_toda_venda_ao_cliente_abate_exceto_cancelada(self):
+-        itens = self.venda([{"sku": self.sku, "quantidade": D("30")}])
++    def test_venda_comum_nao_abate_reservada_abate_e_cancelada_devolve(self):
++        self.venda([{"sku": self.sku, "quantidade": D("10")}])
++        self.assertEqual(self.destinado(), D("50"))
++        itens = self.venda([{"sku": self.sku, "quantidade": D("30")}], reservado=True)
+         self.assertEqual(self.destinado(), D("20"))
+         self.client.post(reverse("pedidos_status_em_lote"),
+                          {"pedido_ids": [itens[0].pedido_id], "status_pedido": "CANCELADO"})
+diff --git a/main/views/services/calcular_saldos_clientes_service.py b/main/views/services/calcular_saldos_clientes_service.py
+index af24b41..8da3e7e 100644
+--- a/main/views/services/calcular_saldos_clientes_service.py
++++ b/main/views/services/calcular_saldos_clientes_service.py
+@@ -32,24 +32,24 @@ class CalcularSaldosClientesService:
+             grupos[chave]["saldo"] += entrada.quantidade
+             grupos[chave]["entradas"].append(entrada)
+ 
+-        # Toda venda ao cliente abate o saldo destinado a ele (decisão de
+-        # negócio), a partir da PRIMEIRA produção destinada daquele SKU ao
+-        # cliente: vendas anteriores saíram do estoque geral, quando ainda não
+-        # havia nada destinado, e não podem consumir produção futura.
+-        # Pedidos cancelados não entregam nada, então não abatem.
+-        vendas = Movimentacao.objects.filter(
++        # Só abatem o saldo destinado as vendas de pedidos marcados como
++        # "reservar": é o que separa a entrega do que foi produzido para o
++        # cliente de uma venda comum do estoque geral. Pedidos cancelados não
++        # entregam nada, então não abatem.
++        reservas = Movimentacao.objects.filter(
+             tipo="SAIDA",
+             origem="VENDA",
++            pedido__reservado=True,
+             parceiro__tipo__in=("CLIENTE", "AMBOS"),
+         ).exclude(status_pedido="CANCELADO").values_list(
+-            "parceiro_id", "sku_id", "quantidade", "data_movimentacao"
++            "parceiro_id", "sku_id", "quantidade"
+         )
+         if deposito_id:
+-            vendas = vendas.filter(deposito_id=deposito_id)
++            reservas = reservas.filter(deposito_id=deposito_id)
+ 
+-        for parceiro_id, sku_id, quantidade, data in vendas:
++        for parceiro_id, sku_id, quantidade in reservas:
+             item = grupos.get((parceiro_id, sku_id))
+-            if item and data >= item["entradas"][0].data_movimentacao:
++            if item:
+                 item["saldo"] -= quantidade
+ 
+         ajustes = AjusteSaldoCliente.objects.select_related("parceiro", "sku", "sku__produto")
+-- 
+2.43.0
+

@@ -149,9 +149,8 @@ class DashboardView(LoginRequiredMixin, TemplateView):
     # ------------------------------------------------------------------
     # Métricas financeiras: faturamento, lucro bruto e margem
     #
-    # O faturamento de cada saída usa o preço NEGOCIADO na movimentação
-    # (preco_unitario) quando informado; senão, cai para o preco_venda
-    # ATUAL do SKU. O custo usa o preco_custo atual do SKU.
+    # Faturamento/custo usam preço e custo congelados na própria venda
+    # (preco_unitario / custo_unitario). Pedidos CANCELADOS ficam de fora.
     # ------------------------------------------------------------------
     def _resumo_financeiro(self, parceiro=None, produto=None, sku=None):
         periodo_raw = self.request.GET.get("periodo", "all")
@@ -163,7 +162,11 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             except (TypeError, ValueError):
                 dias = 0
 
-        qs = Movimentacao.objects.filter(tipo="SAIDA", origem="VENDA")
+        # Pedidos cancelados saem do faturamento (o estoque não volta
+        # sozinho: a devolução física exige uma entrada explícita).
+        qs = Movimentacao.objects.filter(tipo="SAIDA", origem="VENDA").exclude(
+            status_pedido="CANCELADO"
+        )
         if parceiro:
             qs = qs.filter(parceiro=parceiro)
         if produto:
@@ -175,13 +178,15 @@ class DashboardView(LoginRequiredMixin, TemplateView):
                 data_movimentacao__gte=timezone.now() - timedelta(days=dias)
             )
 
+        # Preço e custo vêm do que foi CONGELADO na venda; o SKU só é usado
+        # como fallback para registros antigos sem snapshot.
         qs = qs.annotate(
             valor_venda=ExpressionWrapper(
                 Coalesce(F("preco_unitario"), F("sku__preco_venda"), Value(0)) * F("quantidade"),
                 output_field=DecimalField(max_digits=16, decimal_places=2),
             ),
             custo_venda=ExpressionWrapper(
-                Coalesce(F("sku__preco_custo"), Value(0)) * F("quantidade"),
+                Coalesce(F("custo_unitario"), F("sku__preco_custo"), Value(0)) * F("quantidade"),
                 output_field=DecimalField(max_digits=16, decimal_places=2),
             ),
         )
@@ -189,57 +194,30 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             faturamento=Sum("valor_venda"),
             custo=Sum("custo_venda"),
         )
+        # Mesma base (filtros + período), restrita aos itens faturados.
+        agregado_fat = qs.filter(status_pedido="FATURADO").aggregate(
+            faturamento=Sum("valor_venda"),
+            custo=Sum("custo_venda"),
+        )
 
         # Nº de PEDIDOS (tabela Pedido), não de movimentações: cada pedido
-        # conta UMA vez, mesmo com vários SKUs. Saídas avulsas sem pedido não
-        # contam (continuam valendo no faturamento). Orçamentos ficam de fora.
-        pedidos_qs = Pedido.objects.exclude(origem="ORCAMENTO")
-        if parceiro:
-            # Pedido multi-cliente: conta pelo cliente principal OU por
-            # qualquer cliente atribuído aos seus itens.
-            pedidos_qs = pedidos_qs.filter(
-                Q(parceiro=parceiro) | Q(itens__parceiro=parceiro)
-            )
-        if produto:
-            pedidos_qs = pedidos_qs.filter(itens__sku__produto=produto)
-        if sku:
-            pedidos_qs = pedidos_qs.filter(itens__sku=sku)
-        if dias:
-            pedidos_qs = pedidos_qs.filter(
-                criado_em__gte=timezone.now() - timedelta(days=dias)
-            )
-        num_pedidos = pedidos_qs.distinct().count()
-        pedidos_faturados = pedidos_qs.filter(status_pedido__iexact="FATURADO").distinct()
-        
-        pedidos_faturados_soma = (
-            Movimentacao.objects.filter(tipo="SAIDA", pedido__in=pedidos_faturados)
-            .annotate(
-                valor_venda=ExpressionWrapper(
-                    Coalesce(F("preco_unitario"), F("sku__preco_venda"), Value(0)) * F("quantidade"),
-                    output_field=DecimalField(max_digits=16, decimal_places=2),
-                ),
-                custo_venda=ExpressionWrapper(
-                    Coalesce(F("sku__preco_custo"), Value(0)) * F("quantidade"),
-                    output_field=DecimalField(max_digits=16, decimal_places=2),
-                ),
-            )
-            .aggregate(
-                faturamento=Sum("valor_venda"),
-                custo=Sum("custo_venda"),
-            )
+        # conta UMA vez, mesmo com vários SKUs. Usa a MESMA base de itens do
+        # faturamento (filtros, período por data_movimentacao, sem cancelados),
+        # então faturamento e contagem nunca divergem de período.
+        num_pedidos = (
+            qs.filter(pedido__isnull=False).values("pedido_id").distinct().count()
         )
-      
+
         faturamento = agregado["faturamento"] or Decimal("0")
         custo = agregado["custo"] or Decimal("0")
         lucro = faturamento - custo
-        
-        # Ajuste para calcular o lucro real dos pedidos faturados
-        faturamento_fat = pedidos_faturados_soma["faturamento"] or Decimal("0")
-        custo_fat = pedidos_faturados_soma["custo"] or Decimal("0")
+
+        faturamento_fat = agregado_fat["faturamento"] or Decimal("0")
+        custo_fat = agregado_fat["custo"] or Decimal("0")
         lucro_faturado = faturamento_fat - custo_fat
-        
+
         margem = (lucro * Decimal("100") / faturamento) if faturamento else Decimal("0")
-    
+
         return (
             {
                 "faturamento": faturamento,

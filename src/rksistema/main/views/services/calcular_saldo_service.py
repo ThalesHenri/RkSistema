@@ -10,8 +10,10 @@ class CalcularSaldoService:
     """Calcula o saldo atual de um SKU, opcionalmente filtrado por depósito."""
 
     @staticmethod
-    def executar(*, sku, deposito=None):
+    def executar(*, sku, deposito=None, excluindo_ids=None):
         qs = Movimentacao.objects.filter(sku=sku)
+        if excluindo_ids:
+            qs = qs.exclude(id__in=excluindo_ids)
         if deposito is not None:
             qs = qs.filter(deposito=deposito)
 

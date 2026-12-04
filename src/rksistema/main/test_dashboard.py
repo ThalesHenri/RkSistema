@@ -168,8 +168,12 @@ class DashboardNumPedidosTestCase(TestCase):
     def test_filtro_por_periodo(self):
         pedido = self._pedido([{"sku": self.sku, "quantidade": Decimal("2")}])
         # criado_em é auto_now_add; deslocamos via update para sair dos 7 dias.
+        # A competência é a data dos itens (mesma base do faturamento).
         Pedido.objects.filter(pk=pedido.pk).update(
             criado_em=pedido.criado_em - timedelta(days=30)
+        )
+        Movimentacao.objects.filter(pedido=pedido).update(
+            data_movimentacao=pedido.criado_em - timedelta(days=30)
         )
         self.assertEqual(self._financeiro(periodo="7")["num_pedidos"], 0)
         self.assertEqual(self._financeiro(periodo="all")["num_pedidos"], 1)

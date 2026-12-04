@@ -1,6 +1,8 @@
 from collections import defaultdict
 from decimal import Decimal
 
+from django.db.models import Q
+
 from main.models import AjusteSaldoCliente, Movimentacao
 
 
@@ -30,12 +32,18 @@ class CalcularSaldosClientesService:
             grupos[chave]["saldo"] += entrada.quantidade
             grupos[chave]["entradas"].append(entrada)
 
+        # Só abatem o saldo destinado as vendas de pedidos marcados como
+        # "reservar": é o que separa a entrega do que foi produzido para o
+        # cliente de uma venda comum do estoque geral. Pedidos cancelados não
+        # entregam nada, então não abatem.
         reservas = Movimentacao.objects.filter(
             tipo="SAIDA",
             origem="VENDA",
             pedido__reservado=True,
             parceiro__tipo__in=("CLIENTE", "AMBOS"),
-        ).values_list("parceiro_id", "sku_id", "quantidade")
+        ).exclude(status_pedido="CANCELADO").values_list(
+            "parceiro_id", "sku_id", "quantidade"
+        )
         if deposito_id:
             reservas = reservas.filter(deposito_id=deposito_id)
 
@@ -46,7 +54,11 @@ class CalcularSaldosClientesService:
 
         ajustes = AjusteSaldoCliente.objects.select_related("parceiro", "sku", "sku__produto")
         if deposito_id:
-            ajustes = ajustes.filter(deposito_id=deposito_id)
+            # Ajuste sem depósito é global: vale em qualquer visão. Antes ele
+            # sumia ao filtrar por depósito e o mesmo saldo mostrava 2 valores.
+            ajustes = ajustes.filter(
+                Q(deposito_id=deposito_id) | Q(deposito__isnull=True)
+            )
         for ajuste in ajustes:
             item = grupos.get((ajuste.parceiro_id, ajuste.sku_id))
             if item:

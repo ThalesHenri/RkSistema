@@ -12,6 +12,8 @@ Rode os testes com:
 from django.db import transaction
 
 from main.models.movimentacao import Movimentacao
+from main.views.services.calcular_saldo_service import CalcularSaldoService
+from main.views.services.estoque_error import EstoqueError
 
 
 class ExcluirPedidoService:
@@ -28,6 +30,22 @@ class ExcluirPedidoService:
                 movimentacao_origem_id__in=ids
             ).values_list("id", flat=True)
             ids.update(vinculados)
+            # Excluir um pedido de venda só devolve estoque, mas pedidos com
+            # pares de produção vinculados podem retirar estoque já consumido.
+            afetados = (
+                Movimentacao.objects.filter(id__in=ids)
+                .exclude(tipo="ORCAMENTO")
+                .select_related("sku", "deposito")
+            )
+            for sku, deposito in {(m.sku, m.deposito) for m in afetados}:
+                saldo = CalcularSaldoService.executar(
+                    sku=sku, deposito=deposito, excluindo_ids=ids
+                )
+                if saldo < 0:
+                    raise EstoqueError(
+                        f"Exclusão bloqueada: o saldo de {sku} em {deposito} "
+                        f"ficaria {saldo}."
+                    )
             Movimentacao.objects.filter(id__in=ids).update(movimentacao_origem=None)
             Movimentacao.objects.filter(id__in=ids).delete()
 

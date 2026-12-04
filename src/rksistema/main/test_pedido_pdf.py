@@ -209,12 +209,12 @@ class ServicoPedidoPdfTestCase(BasePedidoPdfTestCase):
         self.assertNotIn(b".831373 .686275 .215686", conteudo)
 
     def test_total_usa_preco_fallback_do_sku(self):
-        # Sem preço negociado na venda, a prop `valor_total` do modelo volta None
-        # (por isso o PDF usava "—" na coluna Total). O total deve ser recalculado
-        # com o preço atual do SKU: 5 x R$ 10,00 = R$ 50,00.
+        # Sem preço negociado, a venda CONGELA o preço de tabela vigente
+        # (5 x R$ 10,00 = R$ 50,00). Reajustar o SKU depois não muda o pedido.
         saida_sem_preco = self._saida(quantidade="5", preco=None)
-        self.assertIsNone(saida_sem_preco.preco_unitario)
-        self.assertIsNone(saida_sem_preco.valor_total)
+        self.assertEqual(saida_sem_preco.preco_unitario, Decimal("10.00"))
+        type(self.sku).objects.filter(pk=self.sku.pk).update(preco_venda=Decimal("99"))
+        saida_sem_preco.refresh_from_db()
         self.assertEqual(_total(saida_sem_preco), Decimal("50.00"))
 
         pdf = gerar_pdf_pedido(saida_sem_preco, usuario=self.usuario)

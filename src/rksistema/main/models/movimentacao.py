@@ -25,6 +25,14 @@ ORIGEM_MOVIMENTACAO_CHOICES = [
     ("ORCAMENTO", "Orçamento"),
 ]
 
+# Origens permitidas em lançamentos manuais (formulários, API e services).
+# PRODUCAO só nasce pelo RegistrarProducaoService (par saída MP + entrada PA)
+# e ORCAMENTO só pelo RegistrarOrcamentoService (não movimenta estoque).
+ORIGENS_ENTRADA = ("COMPRA", "DEVOLUCAO_CLIENTE", "AJUSTE_INVENTARIO")
+ORIGENS_SAIDA = ("VENDA", "PERDA", "DEVOLUCAO_FORNECEDOR", "AJUSTE_INVENTARIO")
+ORIGEM_ENTRADA_CHOICES = [c for c in ORIGEM_MOVIMENTACAO_CHOICES if c[0] in ORIGENS_ENTRADA]
+ORIGEM_SAIDA_CHOICES = [c for c in ORIGEM_MOVIMENTACAO_CHOICES if c[0] in ORIGENS_SAIDA]
+
 STATUS_PEDIDO_CHOICES = [
     ("PENDENTE", "Pendente"),
     ("FATURADO", "Faturado"),
@@ -83,6 +91,18 @@ class Movimentacao(models.Model):
         blank=True,
         validators=[MinValueValidator(0)],
         help_text="Preço negociado nesta movimentação (venda). Se vazio, usa o preço atual do SKU.",
+    )
+    custo_unitario = models.DecimalField(
+        "custo unitário",
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0)],
+        help_text=(
+            "Custo do SKU congelado no momento da venda. Reajustes posteriores "
+            "do SKU não alteram o lucro de vendas já registradas."
+        ),
     )
     status_pedido = models.CharField(
         "status do pedido",

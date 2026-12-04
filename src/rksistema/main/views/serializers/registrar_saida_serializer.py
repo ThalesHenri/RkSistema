@@ -1,16 +1,18 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from main.models.sku import SKU
 from main.models.deposito import Deposito
 from main.models.parceiro import Parceiro
-from main.models.movimentacao import ORIGEM_MOVIMENTACAO_CHOICES, FORMA_PAGAMENTO_CHOICES
+from main.models.movimentacao import ORIGEM_SAIDA_CHOICES, FORMA_PAGAMENTO_CHOICES
 
 
 class RegistrarSaidaSerializer(serializers.Serializer):
     sku = serializers.PrimaryKeyRelatedField(queryset=SKU.objects.all(), required=False)
     deposito = serializers.PrimaryKeyRelatedField(queryset=Deposito.objects.all())
     quantidade = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
-    origem = serializers.ChoiceField(choices=ORIGEM_MOVIMENTACAO_CHOICES)
+    origem = serializers.ChoiceField(choices=ORIGEM_SAIDA_CHOICES)
     parceiro = serializers.PrimaryKeyRelatedField(queryset=Parceiro.objects.all(), required=False, allow_null=True)
     documento = serializers.CharField(required=False, allow_blank=True, default="")
     observacao = serializers.CharField(required=False, allow_blank=True, default="")
@@ -35,7 +37,10 @@ class RegistrarSaidaSerializer(serializers.Serializer):
 
 class RegistrarSaidaItemSerializer(serializers.Serializer):
     sku = serializers.PrimaryKeyRelatedField(queryset=SKU.objects.all())
-    quantidade = serializers.DecimalField(max_digits=12, decimal_places=2)
+    quantidade = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    parceiro = serializers.PrimaryKeyRelatedField(
+        queryset=Parceiro.objects.all(), required=False, allow_null=True,
+    )
     preco_unitario = serializers.DecimalField(
         max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=0,
     )

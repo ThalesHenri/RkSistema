@@ -20,6 +20,7 @@ from django.db import transaction
 from main.models.movimentacao import Movimentacao
 from main.views.services.calcular_saldo_service import CalcularSaldoService
 from main.views.services.estoque_error import EstoqueError
+from main.views.services.registrar_saida_service import precos_congelados
 
 
 class EditarPedidoService:
@@ -36,8 +37,21 @@ class EditarPedidoService:
 
         # Quantidade que o pedido atual já reservava (por SKU/depósito).
         atuais = defaultdict(Decimal)
-        for item in pedido.itens.select_related("sku").all():
+        itens_atuais = list(pedido.itens.select_related("sku").all())
+        for item in itens_atuais:
             atuais[(item.sku_id, item.deposito_id)] += item.quantidade
+
+        # A edição NÃO muda a competência da venda: os itens recriados herdam a
+        # data original (senão a receita "migra" para o período da edição) e o
+        # custo congelado na venda original.
+        data_original = min(
+            (item.data_movimentacao for item in itens_atuais),
+            default=pedido.criado_em,
+        )
+        custo_original = {
+            item.sku_id: item.custo_unitario
+            for item in itens_atuais if item.custo_unitario is not None
+        }
 
         skus = {}
         novos = defaultdict(Decimal)
@@ -86,7 +100,19 @@ class EditarPedidoService:
             Movimentacao.objects.filter(id__in=ids).delete()
 
         tipo = "ORCAMENTO" if eh_orcamento else "SAIDA"
-        return [
+
+        def precos(item):
+            if eh_orcamento:
+                return {"preco_unitario": item.get("preco_unitario")}
+            valores = precos_congelados(
+                sku=item["sku"], origem=pedido.origem,
+                preco_unitario=item.get("preco_unitario"),
+            )
+            if item["sku"].pk in custo_original:
+                valores["custo_unitario"] = custo_original[item["sku"].pk]
+            return valores
+
+        novos_itens = [
             Movimentacao.objects.create(
                 sku=item["sku"], deposito=deposito, pedido=pedido,
                 tipo=tipo, origem=pedido.origem,
@@ -96,10 +122,17 @@ class EditarPedidoService:
                 parceiro=item.get("parceiro") or pedido.parceiro,
                 documento=pedido.documento,
                 observacao=pedido.observacao,
-                preco_unitario=item.get("preco_unitario"),
                 status_pedido=pedido.status_pedido,
                 forma_pagamento=pedido.forma_pagamento,
                 prazo_pagamento=pedido.prazo_pagamento,
+                **precos(item),
             )
             for item in itens
         ]
+        # data_movimentacao é auto_now_add: ajusta via update() após o create.
+        Movimentacao.objects.filter(
+            pk__in=[item.pk for item in novos_itens]
+        ).update(data_movimentacao=data_original)
+        for item in novos_itens:
+            item.data_movimentacao = data_original
+        return novos_itens

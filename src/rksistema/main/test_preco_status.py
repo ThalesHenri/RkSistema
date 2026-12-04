@@ -157,12 +157,12 @@ class StatusPedidoTestCase(BaseMovimentacaoTestCase):
         self.assertEqual(saida.preco_unitario, Decimal("8.50"))
         self.assertEqual(saida.valor_total, Decimal("42.50"))
 
-    def test_saida_sem_preco_fica_nulo(self):
+    def test_saida_sem_preco_congela_preco_de_tabela(self):
         self._entrada()
         saida = self._saida()
         saida.refresh_from_db()
-        self.assertIsNone(saida.preco_unitario)
-        self.assertIsNone(saida.valor_total)
+        self.assertEqual(saida.preco_unitario, self.sku.preco_venda)
+        self.assertEqual(saida.custo_unitario, self.sku.preco_custo)
 
 
 class AtualizarPrecoStatusAPITestCase(BaseMovimentacaoTestCase):

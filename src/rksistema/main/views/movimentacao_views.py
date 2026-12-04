@@ -12,6 +12,9 @@ from main.views.serializers.registrar_entrada_serializer import RegistrarEntrada
 from main.views.serializers.registrar_saida_serializer import RegistrarSaidaSerializer
 from main.views.serializers.registrar_producao_serializer import RegistrarProducaoSerializer
 from main.views.serializers.atualizar_preco_status_serializer import AtualizarPrecoStatusSerializer
+from main.views.serializers.registrar_orcamento_serializer import RegistrarOrcamentoSerializer
+from main.views.services.registrar_orcamento_service import RegistrarOrcamentoService
+from main.views.services.efetivar_orcamento_service import EfetivarOrcamentoService
 from main.views.services.registrar_entrada_service import RegistrarEntradaService
 from main.views.services.registrar_saida_service import RegistrarSaidaService
 from main.views.services.registrar_producao_service import RegistrarProducaoService
@@ -28,9 +31,16 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
     A criação em si nunca é genérica — sempre passa por um dos services.
     """
 
-    queryset = Movimentacao.objects.all()
     serializer_class = MovimentacaoSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = Movimentacao.objects.all()
+        # Itens de orçamento não são estoque: ficam fora da listagem (quem
+        # soma a API não pode contá-los). A action `efetivar` precisa deles.
+        if self.action != "efetivar":
+            qs = qs.exclude(tipo="ORCAMENTO")
+        return qs
 
     @action(detail=False, methods=["post"])
     def entrada(self, request):
@@ -155,6 +165,7 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
                 usuario=usuario,
                 documento=dados.get("documento", ""),
                 observacao=dados.get("observacao", ""),
+                parceiro=dados.get("parceiro"),
             )
         except EstoqueError as erro:
             return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
@@ -164,5 +175,49 @@ class MovimentacaoViewSet(ReadOnlyModelViewSet):
                 MovimentacaoSerializer(resultado["saida"]).data,
                 MovimentacaoSerializer(resultado["entrada"]).data,
             ],
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=False, methods=["post"])
+    def orcamento(self, request):
+        """Cria um orçamento (pedido simulado — não movimenta estoque)."""
+        entrada = RegistrarOrcamentoSerializer(data=request.data)
+        entrada.is_valid(raise_exception=True)
+        dados = entrada.validated_data
+        itens = dados.get("itens") or [{
+            "sku": dados["sku"],
+            "quantidade": dados["quantidade"],
+            "preco_unitario": dados.get("preco_unitario"),
+        }]
+        try:
+            movimentacoes = RegistrarOrcamentoService.executar_varios(
+                itens=itens, deposito=dados["deposito"], usuario=request.user,
+                parceiro=dados.get("parceiro"), documento=dados.get("documento", ""),
+                observacao=dados.get("observacao", ""),
+                forma_pagamento=dados.get("forma_pagamento"),
+                prazo_pagamento=dados.get("prazo_pagamento", ""),
+            )
+        except EstoqueError as erro:
+            return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            MovimentacaoSerializer(movimentacoes, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=["post"])
+    def efetivar(self, request, pk=None):
+        """Efetiva o orçamento ao qual este item pertence."""
+        item = self.get_object()
+        if item.tipo != "ORCAMENTO" or not item.pedido_id:
+            return Response(
+                {"detail": "Esta movimentação não é item de um orçamento."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            pedido = EfetivarOrcamentoService.executar(item.pedido, usuario=request.user)
+        except EstoqueError as erro:
+            return Response({"detail": str(erro)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            MovimentacaoSerializer(pedido.itens.first()).data,
             status=status.HTTP_201_CREATED,
         )

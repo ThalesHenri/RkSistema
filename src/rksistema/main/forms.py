@@ -13,6 +13,8 @@ from main.models import (
 )
 from main.models.movimentacao import (
     ORIGEM_MOVIMENTACAO_CHOICES,
+    ORIGEM_ENTRADA_CHOICES,
+    ORIGEM_SAIDA_CHOICES,
     STATUS_PEDIDO_CHOICES,
     FORMA_PAGAMENTO_CHOICES,
 )
@@ -147,6 +149,7 @@ class _MovimentacaoForm(forms.Form):
 class MovimentacaoEntradaForm(_MovimentacaoForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["origem"].choices = ORIGEM_ENTRADA_CHOICES
         self.fields["origem"].initial = "COMPRA"
         self.fields["parceiro"].label = "Fornecedor (opcional)"
 
@@ -179,6 +182,7 @@ class MovimentacaoSaidaForm(_MovimentacaoForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["origem"].choices = ORIGEM_SAIDA_CHOICES
         self.fields["origem"].initial = "VENDA"
         self.fields["parceiro"].label = "Cliente (opcional)"
         self.itens_adicionais = []
